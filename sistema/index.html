@@ -3245,6 +3245,38 @@ async function cargarBanco(){
   }
 }
 
+// Huecos en el estado de cuenta: cada movimiento del banco trae el saldo que quedó
+// después de él, así que la apertura de un día tiene que ser el cierre del día
+// anterior (o el saldo de arranque). Si no cuadra, faltan movimientos entre esas
+// fechas (ej. un estado de cuenta que se saltó un día). Los días sin saldo no se revisan.
+async function huecosDelBanco(c){
+  const { data } = await db.from('movimientos_banco').select('fecha, monto, saldo, referencia')
+    .eq('cuenta_id', c.id).order('fecha').limit(10000);
+  const porDia = {};
+  (data || []).filter(m=>!String(m.referencia || '').startsWith('CAJA-'))
+    .forEach(m=>{ (porDia[m.fecha] ||= []).push(m); });
+  const cts = n=>Math.round(Number(n) * 100);
+  const huecos = [];
+  let prev = c.fecha_saldo ? {fecha: c.fecha_saldo, cierre: cts(c.saldo_inicial)} : null;
+  for(const f of Object.keys(porDia).sort()){
+    const ms = porDia[f];
+    if(ms.some(m=>m.saldo == null)){ prev = null; continue; }
+    const desp = ms.map(m=>cts(m.saldo)), antes = ms.map(m=>cts(m.saldo) - cts(m.monto));
+    // el primero del día es el que no sigue a ningún otro; el último, al que ninguno sigue
+    const ini = ms.findIndex((m, i)=>!desp.some((d, j)=>j !== i && d === antes[i]));
+    const fin = ms.findIndex((m, i)=>!antes.some((a, j)=>j !== i && a === desp[i]));
+    if(ini < 0 || fin < 0){ prev = null; continue; }
+    const apertura = antes[ini], cierre = desp[fin];
+    const suma = ms.reduce((t, m)=>t + cts(m.monto), 0);
+    if(prev && apertura !== prev.cierre) huecos.push({desde: prev.fecha, hasta: f, monto: (apertura - prev.cierre) / 100});
+    if(cierre - apertura !== suma) huecos.push({desde: f, hasta: f, monto: (cierre - apertura - suma) / 100});
+    prev = {fecha: f, cierre};
+  }
+  return huecos;
+}
+const textoHueco = (h, c)=>(h.desde === h.hasta ? 'El ' + fechaCorta(h.hasta) : 'Entre el ' + fechaCorta(h.desde) + ' y el ' + fechaCorta(h.hasta))
+  + ' faltan ' + (h.monto < 0 ? 'salidas' : 'entradas') + ' por ' + fmtCuenta(Math.abs(h.monto), c);
+
 const cuentaDe = id=>cuentasBanco.find(c=>c.id === id) || {};
 const fmtCuenta = (n, c)=>(c || cuentaDe(cuentaActual)).moneda === 'VES' ? fmtBs(n) : fmtMoney(n);
 const soloDigitos = s=>String(s || '').replace(/\D/g, '');
@@ -3944,6 +3976,7 @@ function renderBancoCuenta(body){
     + '<div class="comp-item"><span class="t">Saldo de arranque' + (c.fecha_saldo ? ' al ' + fechaCorta(c.fecha_saldo) : '') + '</span><span>' + fmtCuenta(c.saldo_inicial, c) + '</span></div>'
     + '<div class="comp-item"><span class="t">Saldo según el sistema</span><span><b>' + fmtCuenta(s.saldo, c) + '</b></span></div>'
     + '<div class="comp-item"><span class="t">Movimientos sin conciliar</span><span' + (sinConciliar.length ? ' style="color:var(--amber);"' : '') + '>' + sinConciliar.length + '</span></div>'
+    + '<div id="bcHuecos"></div>'
     + (sinConciliar.filter(esComision).length ? '<div class="comp-item"><span class="t">De ellos, comisiones del banco (se registran solas con ⚡)</span><span>' + sinConciliar.filter(esComision).length + '</span></div>' : '')
     + '<div style="display:flex;gap:6px;margin-top:8px;">'
       + '<label class="chip" style="background:var(--accent);color:#fff;flex:1;text-align:center;cursor:pointer;">📥 Cargar estado de cuenta'
@@ -3956,6 +3989,14 @@ function renderBancoCuenta(body){
 
   document.getElementById('bcCuenta').onchange = async e=>{ cuentaActual = e.target.value; await refrescarCuentas(); };
   const aviso = document.getElementById('bcAviso');
+  huecosDelBanco(c).then(hs=>{
+    const el = document.getElementById('bcHuecos');
+    if(!el || !hs.length) return;
+    el.innerHTML = '<div class="assumption" style="border-left:3px solid var(--red);color:var(--red);margin:6px 0;">'
+      + '⚠️ <b>Faltan movimientos del banco</b>: el saldo que informa el banco no cuadra con lo cargado.<br>'
+      + hs.map(h=>'• ' + textoHueco(h, c)).join('<br>')
+      + '<br>Baja del banco los movimientos de esas fechas y cárgalos aquí; los repetidos se ignoran.</div>';
+  }).catch(()=>{});
 
   document.getElementById('bcArchivo').onchange = async e=>{
     const files = e.target.files;
@@ -3978,12 +4019,13 @@ function renderBancoCuenta(body){
       const auto = await conciliarAutomatico();
       await cargarBanco();
       const s2 = saldosCuentas[cuentaActual] || {};
-      const finBanco = nuevos.filter(m=>m.saldo != null).slice(-1)[0];
       let msj = nuevos.length + ' movimiento(s) leído(s)' + (antes ? ' (' + antes + ' anteriores al saldo de arranque no se cargan)' : '')
         + '. Se conciliaron solos ' + auto + '.';
-      if(finBanco && Math.abs(Number(s2.saldo) - finBanco.saldo) > 0.01)
-        msj += '\n\n⚠️ El banco dice que el saldo al ' + fechaCorta(finBanco.fecha) + ' es ' + fmtCuenta(finBanco.saldo, c)
-          + ' y el sistema da ' + fmtCuenta(s2.saldo, c) + '. Revisa que no falte un estado de cuenta intermedio.';
+      const hs = await huecosDelBanco(c).catch(()=>[]);
+      if(hs.length)
+        msj += '\n\n⚠️ FALTAN MOVIMIENTOS DEL BANCO (el saldo del banco no cuadra con lo cargado):\n'
+          + hs.map(h=>'• ' + textoHueco(h, c)).join('\n')
+          + '\n\nBaja los movimientos de esas fechas y cárgalos. El sistema da ' + fmtCuenta(s2.saldo, c) + '.';
       alert(msj);
       await refrescarCuentas();
     }catch(err){ aviso.textContent = 'No se pudo cargar: ' + err.message; }
@@ -6450,6 +6492,213 @@ async function abrirRecibo(reciboId){
   }
 }
 
+// ---------- Recibo preliminar (sql/46) y cierre del mes con envío por correo ----------
+// La preliminar corre la misma emisión de siempre y la deshace: muestra los recibos
+// tal como saldrían, con avisos de lo que conviene revisar antes de cerrar.
+async function pintarPreliminar(host, periodo){
+  host.innerHTML = '<div class="empty" style="padding:8px;">Armando el recibo preliminar…</div>';
+  const [a, m] = periodo.split('-').map(Number);
+  const desde = periodo + '-01';
+  const hasta = periodo + '-' + String(new Date(a, m, 0).getDate()).padStart(2, '0');
+  const { data: pre, error } = await db.rpc('preliminar_recibos', {p_anio: a, p_mes: m});
+  if(error){
+    host.innerHTML = '<div class="assumption" style="color:var(--red);">No se pudo armar la preliminar: '
+      + escHtml(/preliminar_recibos|schema cache|does not exist/i.test(error.message) ? 'falta correr sql/46_preliminar_recibos.sql en Supabase' : error.message) + '</div>';
+    return;
+  }
+  const recibos = (pre && pre.recibos) || [];
+
+  // ----- avisos: lo que conviene revisar antes de cerrar -----
+  const avisos = [];
+  const egMes = egresosCache.filter(e=>String(e.fecha || '').slice(0,7) === periodo
+    && e.forma_pago !== 'Efectivo' && !String(e.referencia || '').startsWith('CAJA-'));
+  const [movEg, movPend] = await Promise.all([
+    egMes.length ? db.from('movimientos_banco').select('egreso_id').in('egreso_id', egMes.map(e=>e.id)) : Promise.resolve({data: []}),
+    db.from('movimientos_banco').select('id', {count: 'exact', head: true}).eq('conciliado', false).gte('fecha', desde).lte('fecha', hasta)
+  ]);
+  const conBanco = new Set((movEg.data || []).map(x=>x.egreso_id));
+  const sinBanco = egMes.filter(e=>!conBanco.has(e.id));
+  if(sinBanco.length) avisos.push('🏦 <b>' + sinBanco.length + ' pago(s) sin su movimiento del banco</b>. Revisa que de verdad se hayan hecho:'
+    + '<ul style="margin:4px 0 0 18px;padding:0;">' + sinBanco.map(e=>'<li>' + escHtml(e.numero_control || '') + ' · ' + fechaCorta(e.fecha) + ' · '
+      + escHtml(e.concepto || '') + ' · <b>' + fmtMoney(Number(e.monto_usd)) + '</b>' + (e.referencia ? ' · ref. ' + escHtml(e.referencia) : '') + '</li>').join('') + '</ul>');
+  if(movPend.count) avisos.push('🏦 <b>' + movPend.count + ' movimiento(s) del banco de este mes sin conciliar</b>. Puede faltar registrar algún pago o cobro (pestaña Banco).');
+
+  const sinSoporte = gastosCache.filter(g=>g.origen !== 'nomina' && !tieneSoporte(g));
+  if(sinSoporte.length) avisos.push('🧾 <b>' + sinSoporte.length + ' gasto(s) sin factura o recibo</b>: '
+    + sinSoporte.map(g=>escHtml(g.descripcion) + ' (' + fmtMoney(Number(g.monto)) + ')').join(', ') + '.');
+
+  const vistos = {};
+  gastosCache.filter(g=>g.origen !== 'nomina').forEach(g=>{
+    const k = String(g.proveedor_id || g.proveedor || '').toLowerCase().trim() + '|' + Number(g.monto).toFixed(2);
+    (vistos[k] = vistos[k] || []).push(g);
+  });
+  const repetidos = Object.values(vistos).filter(l=>l.length > 1);
+  if(repetidos.length) avisos.push('🔁 <b>Gastos con el mismo proveedor y el mismo monto</b> (¿cargados dos veces?): '
+    + repetidos.map(l=>escHtml(l[0].proveedor || 'sin proveedor') + ' ' + fmtMoney(Number(l[0].monto)) + ' × ' + l.length).join(', ') + '.');
+
+  const p = presupuestoCache;
+  const idx = p ? indiceMesPresupuesto(p, periodo) : -1;
+  if(p && idx >= 0 && idx <= 11){
+    const gastoCat = {};
+    gastosCache.filter(g=>g.prorrateable).forEach(g=>{ gastoCat[g.categoria_id] = (gastoCat[g.categoria_id] || 0) + Number(g.monto); });
+    const presuCat = {};
+    p.partidas.forEach(x=>{ presuCat[x.categoria_id] = (presuCat[x.categoria_id] || 0) + (x.montos[idx] || 0); });
+    const nombreCat = id=>{ const c = categoriasCache.find(x=>x.id === id); return c ? c.nombre : id; };
+    const pasados = Object.keys(gastoCat).filter(c=>gastoCat[c] - (presuCat[c] || 0) > 0.005)
+      .sort((x, y)=>(gastoCat[y] - (presuCat[y] || 0)) - (gastoCat[x] - (presuCat[x] || 0)));
+    if(pasados.length) avisos.push('📊 <b>Categorías por encima de su partida del presupuesto este mes</b>:'
+      + '<ul style="margin:4px 0 0 18px;padding:0;">' + pasados.map(c=>'<li>' + escHtml(nombreCat(c)) + ': gastado <b>' + fmtMoney(gastoCat[c])
+        + '</b>, presupuestado ' + fmtMoney(presuCat[c] || 0) + '</li>').join('') + '</ul>');
+  }
+
+  const sinCorreo = recibos.map(r=>apartments.find(x=>x.id === r.apartamento_id) || {id: r.apartamento_id}).filter(x=>!correosDe(x).length);
+  if(sinCorreo.length) avisos.push('📧 <b>' + sinCorreo.length + ' apartamento(s) sin correo</b>: no les llegará el recibo por correo ('
+    + sinCorreo.map(x=>escHtml(x.id)).join(', ') + '). Lo verán en el portal.');
+
+  // ----- resumen y lista -----
+  const suma = k=>recibos.reduce((s, r)=>s + Number(r[k] || 0), 0);
+  const asiento = recibos.reduce((s, r)=>s + (r.detalle || []).filter(d=>d.tipo === 'ajuste').reduce((t, d)=>t + Number(d.monto), 0), 0);
+  const fila = r=>{
+    const apt = apartments.find(x=>x.id === r.apartamento_id) || {};
+    const extras = Number(r.monto_multas || 0) + Number(r.monto_cargos || 0);
+    return '<details style="border-bottom:1px solid var(--border);padding:3px 0;"><summary style="cursor:pointer;font-size:12.5px;">'
+      + '<b>' + escHtml(r.apartamento_id) + '</b> · ' + escHtml(apt.propietario || '') + (extras ? ' · <span style="color:var(--amber);">+' + fmtMoney(extras) + ' multas/cargos</span>' : '')
+      + ' · <b>' + fmtMoney(Number(r.monto_total)) + '</b>' + (Number(r.saldo_anterior) > 0 ? ' <span style="color:var(--sub);">(debía ' + fmtMoney(Number(r.saldo_anterior)) + ')</span>' : '') + '</summary>'
+      + '<div style="padding:4px 0 4px 12px;font-size:12px;">'
+      + (r.detalle || []).map(d=>'<div class="comp-item"><span class="t">' + escHtml(d.concepto) + '</span><span>' + fmtMoney(Number(d.monto)) + '</span></div>').join('')
+      + '<div class="comp-item"><span class="t">Alícuota</span><span>' + (Number(r.alicuota) * 100).toFixed(4) + ' %</span></div>'
+      + (r.vence_el ? '<div class="comp-item"><span class="t">Vence</span><span>' + fechaCorta(r.vence_el) + '</span></div>' : '')
+      + '</div></details>';
+  };
+
+  host.innerHTML = '<div style="border:2px dashed var(--accent);border-radius:10px;padding:10px;margin-top:8px;">'
+    + '<div style="font-weight:800;font-size:13px;margin-bottom:6px;">👁 Recibo PRELIMINAR de ' + mesLegible(periodo) + ' · todavía no se ha emitido ni enviado nada</div>'
+    + (avisos.length
+        ? '<div style="background:var(--panel2);border-radius:8px;padding:8px 10px;margin-bottom:8px;font-size:12.5px;line-height:1.5;">'
+          + '<div style="font-weight:700;margin-bottom:4px;">⚠️ Revisa antes de cerrar (' + avisos.length + ')</div>'
+          + avisos.map(x=>'<div style="margin:4px 0;">' + x + '</div>').join('') + '</div>'
+        : '<div class="assumption" style="color:var(--green);">✓ No encontré nada raro en los gastos, pagos y banco del mes.</div>')
+    + '<div class="comp-item"><span class="t">Recibos</span><span>' + recibos.length + '</span></div>'
+    + '<div class="comp-item"><span class="t">Gastos reales que se reparten</span><span>' + fmtMoney(Number(pre.gasto_repartible || 0)) + '</span></div>'
+    + (asiento ? '<div class="comp-item"><span class="t">Asiento control del presupuesto</span><span>' + (asiento >= 0 ? '+' : '−') + fmtMoney(Math.abs(asiento)) + '</span></div>' : '')
+    + '<div class="comp-item"><span class="t">Cuota de condominio (todos)</span><span>' + fmtMoney(suma('monto_condominio')) + '</span></div>'
+    + (suma('monto_multas') + suma('monto_cargos') ? '<div class="comp-item"><span class="t">Multas y cargos</span><span>' + fmtMoney(suma('monto_multas') + suma('monto_cargos')) + '</span></div>' : '')
+    + '<div class="comp-item"><span class="t"><b>Total a facturar</b></span><span><b>' + fmtMoney(suma('monto_total')) + '</b></span></div>'
+    + '<input type="text" id="preBuscar" placeholder="Buscar apartamento o propietario…" style="width:100%;margin:8px 0 4px;">'
+    + '<div id="preLista" style="max-height:420px;overflow:auto;">' + recibos.map(fila).join('') + '</div>'
+    + '<div class="assumption" style="margin-top:8px;">¿Algo está mal? Corrígelo en Gastos o Pagos y vuelve a abrir el recibo preliminar para ver cómo queda.</div>'
+    + (puedeCicloMes()
+        ? '<button class="chip" id="preCerrar" style="background:var(--green);color:#fff;width:100%;margin-top:8px;">✅ Todo bien: cerrar ' + mesLegible(periodo) + ' y enviar los recibos por correo</button>'
+        : notaSinPermiso('Cerrar el mes y enviar los recibos'))
+    + '</div>';
+
+  const buscar = host.querySelector('#preBuscar');
+  buscar.oninput = ()=>{
+    const q = buscar.value.toLowerCase().trim();
+    host.querySelector('#preLista').innerHTML = recibos.filter(r=>{
+      const apt = apartments.find(x=>x.id === r.apartamento_id) || {};
+      return !q || (r.apartamento_id + ' ' + (apt.propietario || '')).toLowerCase().includes(q);
+    }).map(fila).join('');
+  };
+  const btn = host.querySelector('#preCerrar');
+  if(btn) btn.onclick = ()=>cerrarMesYEnviar(periodo, true, btn, avisos.length);
+}
+
+// Cierra el mes (emitiendo antes si hace falta) y manda los recibos por correo
+// a los propietarios que todavía no lo han recibido.
+async function cerrarMesYEnviar(periodo, emitir, btn, nAvisos){
+  if(!confirm((nAvisos ? '⚠️ La preliminar tiene ' + nAvisos + ' aviso(s). ¿Ya los revisaste?\n\n' : '')
+      + (emitir ? 'Se emitirán los recibos de ' + mesLegible(periodo) + ' tal como se ven en la preliminar, ' : 'Se cerrará ' + mesLegible(periodo) + ', ')
+      + 'el mes quedará cerrado (sus gastos ya no se podrán tocar) y cada propietario recibirá su recibo por correo.\n\n¿Seguir?')) return;
+  const t0 = btn.textContent;
+  btn.disabled = true;
+  try{
+    if(emitir){
+      btn.textContent = 'Emitiendo los recibos…';
+      const [a, m] = periodo.split('-').map(Number);
+      const { error } = await db.rpc('emitir_recibos', {p_anio: a, p_mes: m});
+      if(error) throw new Error('No se pudieron emitir los recibos: ' + error.message);
+    }
+    btn.textContent = 'Cerrando el mes…';
+    const { error: errC } = await db.rpc('cerrar_periodo', {p_periodo: periodo});
+    if(errC) throw new Error((emitir ? 'Los recibos ya se emitieron, pero el mes no se pudo cerrar: ' : 'No se pudo cerrar: ') + errC.message);
+    btn.textContent = 'Enviando los correos…';
+    let msj = mesLegible(periodo) + ' quedó cerrado.';
+    try{
+      const r = await enviarRecibosCorreo(periodo, true);
+      msj += '\n\n📧 ' + r.enviados + ' correo(s) enviados.'
+        + (r.fallidos && r.fallidos.length ? '\nNo salieron ' + r.fallidos.length + ': ' + r.fallidos.map(f=>f.para).join(', ') : '')
+        + (r.sinCorreo.length ? '\nSin correo (solo portal): ' + r.sinCorreo.join(', ') : '');
+    }catch(e){
+      msj += '\n\n⚠️ Los correos no salieron: ' + (e.message || e) + '\nPuedes enviarlos desde Avisos › Recibo por correo.';
+    }
+    alert(msj);
+  }catch(e){
+    alert(e.message || e);
+  }
+  btn.disabled = false; btn.textContent = t0;
+  await refrescarCuentas();
+  await recargarDeuda();
+}
+
+// texto del correo del recibo de cada apartamento (lo usan el cierre del mes y Avisos)
+function correosDeRecibos(lista, periodo, tasa, datosPago){
+  const f2 = n=>(Number(n)||0).toLocaleString('es-VE', {minimumFractionDigits:2, maximumFractionDigits:2});
+  const fecha = s=>s ? new Date(s + 'T12:00:00').toLocaleDateString('es-VE', {day:'2-digit', month:'2-digit', year:'numeric'}) : '';
+  const portal = new URL('portal.html', location.href).href;
+  const per = periodosCache.find(p=>p.id===periodo) || {};
+  const enBs = n=>tasa ? ' (Bs ' + f2(Number(n) * tasa) + ')' : '';
+  const correos = [];
+  lista.forEach(x=>{
+    const vence = x.vence_el || per.vence_el;
+    const lineas = [
+      'Hola ' + (x.apt.propietario || '') + ',',
+      '',
+      'Ya está disponible el recibo de condominio de ' + mesLegible(periodo) + ' del apartamento ' + x.apartamento_id + '.',
+      '',
+      'Cuota del mes: $' + f2(x.monto_total) + enBs(x.monto_total),
+      'Total adeudado hoy: $' + f2(x.deuda) + enBs(x.deuda),
+      vence ? 'Vence el: ' + fecha(vence) : '',
+      tasa ? 'Tasa BCV de hoy: ' + f2(tasa) + ' Bs por $. Si pagas en bolívares, usa la tasa del día del pago.' : '',
+      '',
+      'Ve el recibo completo y reporta tu pago en el portal:',
+      portal,
+      '',
+      datosPago ? 'Datos para pagar:\n' + datosPago : '',
+      '',
+      'Junta de Condominio Hatillo Hill'
+    ];
+    x.correos.forEach((para, i)=>correos.push({
+      para, recibo_id: i === 0 ? x.id : undefined,
+      asunto: 'Hatillo Hill · Recibo de ' + mesLegible(periodo) + ' · Apto ' + x.apartamento_id,
+      texto: lineas.join('\n').replace(/\n{3,}/g, '\n\n').trim()
+    }));
+  });
+  return correos;
+}
+
+// manda el recibo del mes por correo; soloPendientes = solo a quien aún no se le envió
+async function enviarRecibosCorreo(periodo, soloPendientes){
+  const [r, d, cfg] = await Promise.all([
+    db.from('recibos').select('id, apartamento_id, monto_total, saldo_anterior, vence_el, enviado_en').eq('periodo_id', periodo),
+    db.from('v_deuda').select('id, monto'),
+    db.from('configuracion').select('valor').eq('clave', 'datos_pago_portal').maybeSingle()
+  ]);
+  if(r.error) throw new Error(r.error.message);
+  const deuda = {}; (d.data || []).forEach(x=>{ deuda[x.id] = Number(x.monto); });
+  const filas = (r.data || []).map(x=>{
+    const a = apartments.find(y=>y.id===x.apartamento_id) || {id: x.apartamento_id};
+    return Object.assign({}, x, {apt: a, correos: correosDe(a), deuda: deuda[x.apartamento_id] || 0});
+  });
+  const sinCorreo = filas.filter(x=>!x.correos.length).map(x=>x.apartamento_id);
+  const lista = filas.filter(x=>x.correos.length && (!soloPendientes || !x.enviado_en));
+  if(!lista.length) return {enviados: 0, fallidos: [], sinCorreo};
+  const tasa = await tasaBcvHoy();
+  const datosPago = ((cfg.data && cfg.data.valor) || '').trim();
+  const res = await llamarFuncion('avisos', { correos: correosDeRecibos(lista, periodo, tasa, datosPago) });
+  return Object.assign({enviados: 0, fallidos: []}, res, {sinCorreo});
+}
+
 // lista de los recibos de un mes, con buscador y estado de pago
 async function pintarListaRecibos(host, periodo){
   const r = await db.from('recibos').select('id, apartamento_id, monto_total').eq('periodo_id', periodo).order('apartamento_id');
@@ -7220,7 +7469,10 @@ function renderCuentasCompleto(body){
   secR.innerHTML = '<h3 class="section tituloCuenta" style="--c:#3b78b5;"><span class="tcIcono">📨</span>Recibos</h3>';
   const presuMes = presupuestoCache && (()=>{ const i = indiceMesPresupuesto(presupuestoCache, mesActual); return i >= 0 && i <= 11; })();
   if(per.estado === 'abierto' && !puedeCicloMes()){
-    secR.innerHTML += notaSinPermiso('Emitir los recibos del mes (o cerrarlo como mes de la administradora anterior)');
+    secR.innerHTML += (puedeCorreoMasivo()
+        ? '<button class="chip" id="cuPreliminar" style="background:var(--accent);color:#fff;width:100%;margin-top:8px;">👁 Ver el recibo preliminar de ' + mesLegible(mesActual) + '</button><div id="cuPreHost"></div>'
+        : '')
+      + notaSinPermiso('Cerrar el mes y enviar los recibos (o cerrarlo como mes de la administradora anterior)');
   } else if(per.estado === 'abierto'){
     const cuotaMes = presuMes ? cuotaPresupuesto(presupuestoCache) : 0;
     secR.innerHTML += (prorrateable > 0 || presuMes)
@@ -7228,12 +7480,14 @@ function renderCuentasCompleto(body){
           ? '<div class="assumption">Al emitir, cada apartamento paga su alícuota de la cuota del presupuesto, <b>'
             + fmtMoney(cuotaMes) + '</b>. Gastos reales que se reparten: ' + fmtMoney(prorrateable)
             + '. Asiento control del presupuesto: <b>' + (cuotaMes - prorrateable >= 0 ? '+' : '−')
-            + fmtMoney(Math.abs(cuotaMes - prorrateable)) + '</b>. Después el mes queda emitido y los gastos ya no se tocan.</div>'
-          : '<div class="assumption">Al emitir, los ' + fmtMoney(prorrateable) + ' se reparten entre los '
-            + apartments.length + ' apartamentos según su alícuota. Después el mes queda emitido y '
-            + 'los gastos ya no se tocan.</div>')
-        + '<button class="chip" id="cuEmitir" style="background:var(--green);color:#fff;width:100%;margin-top:8px;">'
-        + '📨 Emitir recibos de ' + mesLegible(mesActual) + '</button>'
+            + fmtMoney(Math.abs(cuotaMes - prorrateable)) + '</b>.</div>'
+          : '<div class="assumption">Los ' + fmtMoney(prorrateable) + ' de gastos se reparten entre los '
+            + apartments.length + ' apartamentos según su alícuota.</div>')
+        + '<div class="assumption"><b>1.</b> Mira el recibo preliminar y corrige lo que haga falta. '
+        + '<b>2.</b> Cuando todo esté bien, ciérralo: se emiten los recibos, el mes queda cerrado (sus gastos ya no se tocan) '
+        + 'y a cada propietario le llega su recibo por correo.</div>'
+        + '<button class="chip" id="cuPreliminar" style="background:var(--accent);color:#fff;width:100%;margin-top:8px;">'
+        + '👁 Ver el recibo preliminar de ' + mesLegible(mesActual) + '</button><div id="cuPreHost"></div>'
       : '<div class="empty">Carga primero los gastos del mes: el recibo es el reparto de esos gastos.</div>';
     secR.innerHTML += '<details style="margin-top:10px;"><summary style="cursor:pointer;font-weight:700;font-size:12.5px;color:var(--sub);">🏢 Este mes lo facturó la administradora anterior</summary>'
       + '<div class="assumption" style="margin-top:6px;">Para el mes de transición: sus gastos se cargan aquí para que cuenten en el presupuesto del año, '
@@ -7247,7 +7501,7 @@ function renderCuentasCompleto(body){
   } else {
     secR.innerHTML += '<div id="cuResumenRecibos" class="empty">Cargando…</div><div id="cuListaRecibos"></div>'
       + (cerrado ? '' : !puedeCicloMes() ? notaSinPermiso('Cerrar el mes')
-                  : '<button class="chip" id="cuCerrar" style="background:var(--brown);color:#fff;width:100%;margin-top:8px;">🔒 Cerrar el mes</button>');
+                  : '<button class="chip" id="cuCerrar" style="background:var(--brown);color:#fff;width:100%;margin-top:8px;">🔒 Cerrar el mes y enviar los recibos por correo</button>');
   }
   body.appendChild(secR);
 
@@ -7263,20 +7517,12 @@ function renderCuentasCompleto(body){
     await refrescarCuentas();
   };
 
-  const btnEmitir = document.getElementById('cuEmitir');
-  if(btnEmitir) btnEmitir.onclick = async ()=>{
-    if(!confirm('Se emitirán los recibos de ' + mesLegible(mesActual) + ' para los '
-                + apartments.length + ' apartamentos.\n\nDespués el mes queda emitido. ¿Seguir?')) return;
-    btnEmitir.disabled = true; btnEmitir.textContent = 'Emitiendo…';
-    const [a, m] = mesActual.split('-').map(Number);
-    const { data, error } = await db.rpc('emitir_recibos', {p_anio:a, p_mes:m});
-    btnEmitir.disabled = false;
-    if(error){ alert('No se pudieron emitir: ' + error.message); return; }
-    const r = Array.isArray(data) ? data[0] : data;
-    alert('Recibos emitidos.\n\n' + r.apartamentos + ' apartamentos\nRepartido: '
-          + fmtMoney(r.total_repartido) + '\nFacturado: ' + fmtMoney(r.total_facturado));
-    await refrescarCuentas();
-    await recargarDeuda();
+  const btnPre = document.getElementById('cuPreliminar');
+  if(btnPre) btnPre.onclick = async ()=>{
+    btnPre.disabled = true;
+    await pintarPreliminar(document.getElementById('cuPreHost'), mesActual);
+    btnPre.disabled = false;
+    btnPre.textContent = '🔄 Actualizar el recibo preliminar';
   };
 
   if(emitido){
@@ -7297,12 +7543,7 @@ function renderCuentasCompleto(body){
   }
 
   const btnCerrar = document.getElementById('cuCerrar');
-  if(btnCerrar) btnCerrar.onclick = async ()=>{
-    if(!confirm('Al cerrar el mes ya no se podrán registrar gastos en él.\nLo que haga falta corregir se hace con un ajuste en el mes abierto.\n\n¿Cerrar ' + mesLegible(mesActual) + '?')) return;
-    const { error } = await db.rpc('cerrar_periodo', {p_periodo: mesActual});
-    if(error){ alert('No se pudo cerrar: ' + error.message); return; }
-    await refrescarCuentas();
-  };
+  if(btnCerrar) btnCerrar.onclick = ()=>cerrarMesYEnviar(mesActual, false, btnCerrar, 0);
 
   // ----- pagos -----
   const secP = document.createElement('div');
@@ -7734,34 +7975,7 @@ function renderAvisosSeccion(body){
       if(!lista.length) return;
       if(!confirm('Se enviará el recibo de ' + mesLegible(selMes.value) + ' por correo a ' + lista.length + ' propietarios. ¿Enviar?')) return;
       const tasa = await tasaBcvHoy();
-      const per = periodosCache.find(p=>p.id===selMes.value) || {};
-      const enBs = n=>tasa ? ' (Bs ' + f2(Number(n) * tasa) + ')' : '';
-      const correos = [];
-      lista.forEach(x=>{
-        const vence = x.vence_el || per.vence_el;
-        const lineas = [
-          'Hola ' + (x.apt.propietario || '') + ',',
-          '',
-          'Ya está disponible el recibo de condominio de ' + mesLegible(selMes.value) + ' del apartamento ' + x.apartamento_id + '.',
-          '',
-          'Cuota del mes: $' + f2(x.monto_total) + enBs(x.monto_total),
-          'Total adeudado hoy: $' + f2(x.deuda) + enBs(x.deuda),
-          vence ? 'Vence el: ' + fecha(vence) : '',
-          tasa ? 'Tasa BCV de hoy: ' + f2(tasa) + ' Bs por $. Si pagas en bolívares, usa la tasa del día del pago.' : '',
-          '',
-          'Ve el recibo completo y reporta tu pago en el portal:',
-          portal,
-          '',
-          datosPago ? 'Datos para pagar:\n' + datosPago : '',
-          '',
-          'Junta de Condominio Hatillo Hill'
-        ];
-        x.correos.forEach((para, i)=>correos.push({
-          para, recibo_id: i === 0 ? x.id : undefined,
-          asunto: 'Hatillo Hill · Recibo de ' + mesLegible(selMes.value) + ' · Apto ' + x.apartamento_id,
-          texto: lineas.join('\n').replace(/\n{3,}/g, '\n\n').trim()
-        }));
-      });
+      const correos = correosDeRecibos(lista, selMes.value, tasa, datosPago);
       b.disabled = true; const t0 = b.textContent; b.textContent = 'Enviando…';
       try{
         const r = await llamarFuncion('avisos', { correos });
