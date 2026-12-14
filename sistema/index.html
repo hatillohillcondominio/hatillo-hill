@@ -3217,11 +3217,25 @@ function conectarCobroBs(ids){
 let cuentasBanco = [];
 let cuentaActual = null;
 let movimientosCache = [];
+// el administrador busca entre todos los conciliados de los meses abiertos (no solo los 20 últimos)
+let bancoBuscaConc = '';
 let saldosCuentas = {};   // id de cuenta -> {saldo, sin_conciliar}
 let cuentaCaja = null;    // cuentas_banco tipo 'caja'
 let bancoVista = 'cuenta';
 try{ bancoVista = localStorage.getItem('hh_banco_vista') || 'cuenta'; }catch(e){}
 
+// conciliados de la cuenta que coinciden con el texto (referencia, descripción o monto), solo de meses abiertos
+async function buscarConciliados(texto){
+  const t = String(texto).replace(/[,()%*\\]/g, ' ').trim();
+  // 1.014.820,07 (Bs) o 924.35: con coma, los puntos son de miles
+  const crudo = String(texto).trim();
+  const num = parseFloat(crudo.includes(',') ? crudo.replace(/\./g, '').replace(',', '.') : crudo);
+  const filtros = ['referencia.ilike.%' + t + '%', 'descripcion.ilike.%' + t + '%'];
+  if(!isNaN(num) && /^[\d.,\s-]+$/.test(String(texto).trim())) filtros.push('monto.eq.' + num, 'monto.eq.' + (-num));
+  const r = await db.from('movimientos_banco').select('*').eq('cuenta_id', cuentaActual).eq('conciliado', true)
+    .or(filtros.join(',')).order('fecha', {ascending:false}).limit(100);
+  return {data: (r.data || []).filter(m=>mesEstaAbierto(m.fecha)), error: r.error};
+}
 async function cargarBanco(){
   cargarPatronesComision().catch(()=>{});
   const [ctas, sal] = await Promise.all([
@@ -3239,7 +3253,8 @@ async function cargarBanco(){
   if(cuentaActual){
     const [pend, ult] = await Promise.all([
       db.from('movimientos_banco').select('*').eq('cuenta_id', cuentaActual).eq('conciliado', false).order('fecha', {ascending:false}).limit(500),
-      db.from('movimientos_banco').select('*').eq('cuenta_id', cuentaActual).eq('conciliado', true).order('fecha', {ascending:false}).limit(20)
+      bancoBuscaConc && esMaster() ? buscarConciliados(bancoBuscaConc)
+        : db.from('movimientos_banco').select('*').eq('cuenta_id', cuentaActual).eq('conciliado', true).order('fecha', {ascending:false}).limit(20)
     ]);
     movimientosCache = (pend.data || []).concat(ult.data || []);
   }
@@ -3814,6 +3829,7 @@ async function datosCaja(){
   (oi.data || []).forEach(x=>L.push({fecha: x.fecha, origen: 'Otro ingreso', desc: x.concepto, monto: Number(x.monto_usd)}));
   (eg.data || []).forEach(x=>L.push({fecha: x.fecha, ctl: x.numero_control, origen: 'Pago', desc: x.concepto, monto: -Number(x.monto_usd)}));
   (mv.data || []).forEach(x=>L.push({fecha: x.fecha, origen: Number(x.monto) >= 0 ? 'Entrada suelta' : 'Salida suelta', desc: x.descripcion || '', monto: Number(x.monto), movId: x.id}));
+  // los cobros y pagos en efectivo se corrigen en Cobros y en Pagos; aquí solo las entradas y salidas sueltas
   L.sort((a, b)=>String(a.fecha).localeCompare(String(b.fecha)));
   let saldo = Number(c.saldo_inicial) || 0;
   L.forEach(x=>{ saldo = Math.round((saldo + x.monto) * 100) / 100; x.saldo = saldo; });
@@ -3862,10 +3878,50 @@ async function pintarCaja(cont){
         + L.slice().reverse().map(x=>'<tr><td style="text-align:left;white-space:nowrap;">' + fechaCorta(x.fecha) + '</td><td style="text-align:left;">' + nControl({numero_control: x.ctl}) + '</td>'
           + '<td style="text-align:left;">' + esc(x.origen) + '</td><td style="text-align:left;">' + esc(x.desc) + '</td>'
           + '<td style="color:var(--green);">' + (x.monto > 0 ? fmtMoney(x.monto) : '') + '</td><td style="color:var(--red);">' + (x.monto < 0 ? fmtMoney(-x.monto) : '') + '</td>'
-          + '<td><b>' + fmtMoney(x.saldo) + '</b></td><td>' + (x.movId && puede ? '<button class="accionBtn" data-cj-borrar="' + x.movId + '" title="Borrar este movimiento">✕</button>' : '') + '</td></tr>').join('')
+          + '<td><b>' + fmtMoney(x.saldo) + '</b></td><td style="white-space:nowrap;">'
+          + (x.movId && esMaster() && mesEstaAbierto(x.fecha) ? '<button class="accionBtn" data-cj-editar="' + x.movId + '" title="Corregir este movimiento (administrador)">✏️</button>' : '')
+          + (x.movId && puede ? '<button class="accionBtn" data-cj-borrar="' + x.movId + '" title="Borrar este movimiento">✕</button>' : '') + '</td></tr>').join('')
         + '</tbody></table></div>'
       : '<div class="empty">Todavía no hay movimientos de efectivo después del ' + fechaCorta(c.fecha_saldo || hoy) + '.</div>');
   const recargar = ()=>pintarCaja(cont).catch(e=>alert(e.message));
+  // el administrador corrige una entrada o salida suelta del mes abierto
+  cont.querySelectorAll('[data-cj-editar]').forEach(b=>{ b.onclick = ()=>{
+    const tr = b.closest('tr');
+    const sig = tr.nextElementSibling;
+    if(sig && sig.dataset.cjForm){ sig.remove(); return; }
+    const x = L.find(y=>y.movId === b.dataset.cjEditar);
+    if(!x) return;
+    const salida = x.monto < 0;
+    const fila = document.createElement('tr');
+    fila.dataset.cjForm = x.movId;
+    fila.innerHTML = '<td colspan="8" style="text-align:left;"><div style="border:1px dashed var(--accent);border-radius:8px;padding:4px 10px 8px;">'
+      + '<div class="assumption" style="margin:4px 0;">✏️ <b>Corrección del administrador</b> (' + (salida ? 'salida' : 'entrada') + '): queda en la Auditoría.</div>'
+      + '<div class="form-row"><label>Descripción</label><input type="text" data-cj="desc" value="' + escHtml(x.desc) + '"></div>'
+      + '<div class="form-row two"><div><label>Fecha</label><input type="date" data-cj="fecha" value="' + escHtml(x.fecha) + '"></div>'
+      + '<div><label>Monto $</label><input type="number" step="0.01" min="0.01" data-cj="monto" value="' + Math.abs(x.monto) + '"></div></div>'
+      + '<div style="display:flex;gap:6px;"><button class="btn primary" data-cj-guardar style="flex:1;">💾 Guardar cambios</button>'
+      + '<button class="btn ghost" data-cj-cancelar style="flex:0 0 auto;">Cancelar</button></div></div></td>';
+    tr.after(fila);
+    const v = k=>fila.querySelector('[data-cj="' + k + '"]').value.trim();
+    fila.querySelector('[data-cj-cancelar]').onclick = ()=>fila.remove();
+    fila.querySelector('[data-cj-guardar]').onclick = async ev=>{
+      const desc = v('desc'), fecha = v('fecha'), monto = redondear2(parseFloat(v('monto')));
+      if(!desc){ alert('Escribe la descripción.'); return; }
+      if(!(monto > 0)){ alert('El monto debe ser mayor que cero.'); return; }
+      if(!mesEstaAbierto(fecha)){ alert('La fecha tiene que caer en un mes abierto.'); return; }
+      const nuevo = salida ? -monto : monto;
+      const cambios = [];
+      if(desc !== x.desc) cambios.push('descripción: ' + x.desc + ' → ' + desc);
+      if(fecha !== x.fecha) cambios.push('fecha: ' + x.fecha + ' → ' + fecha);
+      if(Math.abs(nuevo - x.monto) > 0.004) cambios.push('monto: ' + fmtMoney(Math.abs(x.monto)) + ' → ' + fmtMoney(monto));
+      if(!cambios.length){ fila.remove(); return; }
+      if(!confirm('Vas a corregir este movimiento de caja:\n\n• ' + cambios.join('\n• ') + '\n\nQueda en la Auditoría. ¿Sigo?')) return;
+      ev.target.disabled = true;
+      const { error } = await db.from('movimientos_banco').update({descripcion: desc, fecha, monto: nuevo}).eq('id', x.movId);
+      if(error){ ev.target.disabled = false; alert('No se pudo guardar: ' + error.message); return; }
+      recargar();
+    };
+  }; });
   cont.querySelectorAll('[data-cj-borrar]').forEach(b=>{ b.onclick = async ()=>{
     if(!confirm('¿Borrar este movimiento de la caja?')) return;
     const { error } = await db.from('movimientos_banco').delete().eq('id', b.dataset.cjBorrar);
@@ -4060,9 +4116,22 @@ function renderBancoCuenta(body){
   };
   lista.innerHTML = movimientosCache.length
     ? (sinConciliar.length ? '<h4 style="margin:6px 0;font-size:12px;color:var(--sub);">Por conciliar</h4>' + sinConciliar.map(fila).join('') : '')
-      + (movimientosCache.some(m=>m.conciliado) ? '<h4 style="margin:12px 0 6px;font-size:12px;color:var(--sub);">Últimos conciliados</h4>'
-          + movimientosCache.filter(m=>m.conciliado).map(fila).join('') : '')
+      + (esMaster() ? '<div style="display:flex;gap:6px;margin:12px 0 4px;"><input type="search" id="bcBuscaConc" value="' + escHtml(bancoBuscaConc) + '" placeholder="✏️ Buscar un conciliado (referencia, descripción o monto)" style="flex:1;">'
+          + '<button class="chip" id="bcBuscaConcIr" style="background:var(--panel2);">🔎</button>'
+          + (bancoBuscaConc ? '<button class="chip" id="bcBuscaConcX" style="background:var(--panel2);">✕</button>' : '') + '</div>' : '')
+      + (movimientosCache.some(m=>m.conciliado) ? '<h4 style="margin:12px 0 6px;font-size:12px;color:var(--sub);">'
+          + (bancoBuscaConc && esMaster() ? 'Conciliados que coinciden con «' + escHtml(bancoBuscaConc) + '» (meses abiertos)' : 'Últimos conciliados') + '</h4>'
+          + movimientosCache.filter(m=>m.conciliado).map(fila).join('')
+        : bancoBuscaConc && esMaster() ? '<div class="empty">Ningún conciliado de un mes abierto coincide con «' + escHtml(bancoBuscaConc) + '».</div>' : '')
     : '<div class="empty">No hay movimientos cargados en esta cuenta.</div>';
+  const bcBusca = document.getElementById('bcBuscaConc');
+  if(bcBusca){
+    const ir = async valor=>{ bancoBuscaConc = valor.trim(); await refrescarCuentas(); };
+    document.getElementById('bcBuscaConcIr').onclick = ()=>ir(bcBusca.value);
+    bcBusca.onkeydown = ev=>{ if(ev.key === 'Enter') ir(bcBusca.value); };
+    const x = document.getElementById('bcBuscaConcX');
+    if(x) x.onclick = ()=>ir('');
+  }
 
   const conciliar = async (movId, campos)=>{
     Object.assign(campos, {conciliado: true, conciliado_por: miPerfil.id, conciliado_en: new Date().toISOString()});
@@ -6120,8 +6189,121 @@ async function registrarCargaNomina(){
     + (fallas.length ? '\n\nNo se pudieron registrar:\n' + fallas.join('\n') : ''));
 }
 
-function renderEgresosSeccion(body){
+// ---------- corrección de un pago a proveedor (solo el administrador, solo meses abiertos) ----------
+function mesEstaAbierto(fecha){
+  const m = String(fecha || '').slice(0, 7);
+  return periodosCache.some(p=>p.id === m && p.estado === 'abierto');
+}
+async function abrirEdicionEgreso(e, host, alTerminar){
+  // el monto de un pago de varias deudas, de nómina o de un préstamo sale de su detalle: aquí no se toca
+  const montoLibre = e.tipo === 'gasto' || e.tipo === 'otro';
+  const gasto = e.gasto_id ? (await db.from('gastos').select('id, periodo_id, descripcion, proveedor, monto, factura_id').eq('id', e.gasto_id).maybeSingle()).data : null;
+  const deFactura = !!(gasto && gasto.factura_id);
+  const factura = deFactura ? facturasCache.find(f=>f.id === gasto.factura_id) || (await db.from('v_facturas_por_pagar').select('*').eq('id', gasto.factura_id).maybeSingle()).data : null;
+  const movs = (await db.from('movimientos_banco').select('fecha, monto, referencia').eq('egreso_id', e.id)).data || [];
+  // a qué otro gasto se puede pasar: los que deben al menos lo de este pago
+  const destinos = e.tipo === 'gasto' && !deFactura
+    ? porPagar.filter(p=>p.tipo === 'gasto' && p.gasto_id !== e.gasto_id && p.pendiente >= Number(e.monto_usd) - 0.005) : [];
   const fmt2 = n=>(Number(n)||0).toLocaleString('es-VE', {minimumFractionDigits:2, maximumFractionDigits:2});
+  host.innerHTML = '<div style="border:1px dashed var(--accent);border-radius:8px;padding:4px 10px 8px;margin:2px 0 10px;">'
+    + '<div class="assumption" style="margin:4px 0;">✏️ <b>Corrección del administrador</b>: queda en la Auditoría con el antes y el después.</div>'
+    + (movs.length ? '<div class="assumption" style="margin:4px 0;">🏦 Está enlazado al banco: ' + movs.map(m=>esc(m.fecha) + ' · Bs ' + fmt2(Math.abs(Number(m.monto))) + (m.referencia ? ' · #' + esc(m.referencia) : '')).join('; ')
+        + '. Si cambias los Bs, ya no van a coincidir con el banco.</div>' : '')
+    + '<div class="form-row two"><div><label>Fecha</label><input type="date" data-x="fecha" value="' + escHtml(e.fecha || '') + '"></div>'
+      + '<div><label>Monto ($)</label><input type="number" step="0.01" min="0.01" data-x="monto" value="' + Number(e.monto_usd) + '"' + (montoLibre ? '' : ' disabled') + '></div></div>'
+    + (montoLibre ? '' : '<div class="assumption" style="margin-top:0;">El monto de este pago sale de su detalle (' + (e.tipo === 'lote' ? 'varias deudas' : e.tipo === 'prestamo' ? 'préstamo' : 'nómina') + '): si está mal, anúlalo y regístralo de nuevo.</div>')
+    + '<div class="form-row two"><div><label>Tasa BCV (Bs por $)</label><input type="number" step="0.0001" data-x="tasa" value="' + (e.tasa_bcv != null ? Number(e.tasa_bcv) : '') + '"></div>'
+      + '<div><label>Monto en Bs</label><input type="number" step="0.01" data-x="bs" value="' + (e.monto_bs != null ? Number(e.monto_bs) : '') + '"></div></div>'
+    + '<div class="form-row two"><div><label>Forma</label><select data-x="forma">'
+      + [...new Set(['Transferencia','Pago móvil','Efectivo','Otro', e.forma_pago].filter(Boolean))].map(f=>'<option' + (f === e.forma_pago ? ' selected' : '') + '>' + esc(f) + '</option>').join('') + '</select></div>'
+      + '<div><label>Referencia</label><input type="text" data-x="ref" value="' + escHtml(e.referencia || '') + '"></div></div>'
+    + '<div class="form-row"><label>Nota</label><input type="text" data-x="nota" value="' + escHtml(e.nota || '') + '"></div>'
+    + (e.tipo === 'gasto' && !deFactura
+        ? '<div class="form-row"><label>¿Qué gasto paga?</label><select data-x="gasto">'
+          + '<option value="">' + esc(gasto ? gasto.descripcion + (gasto.proveedor ? ' · ' + gasto.proveedor : '') + ' (el actual)' : 'el actual') + '</option>'
+          + destinos.map(p=>'<option value="' + p.gasto_id + '">' + esc(mesLegible(p.periodo) + ' · ' + p.concepto + ' · debe ' + fmtMoney(p.pendiente)) + '</option>').join('')
+          + '</select></div>' : '')
+    + (deFactura ? '<div class="assumption" style="margin-top:0;">Es el pago de la factura «' + esc((factura && factura.descripcion) || gasto.descripcion) + '»: si cambias el monto, su gasto del mes cambia igual.</div>' : '')
+    + '<div style="display:flex;gap:6px;margin-top:6px;"><button class="btn primary" data-x-guardar style="flex:1;">💾 Guardar cambios</button>'
+    + '<button class="btn ghost" data-x-cerrar style="flex:0 0 auto;">Cancelar</button></div></div>';
+  const v = k=>host.querySelector('[data-x="' + k + '"]');
+  // los Bs se recalculan solos al cambiar el monto o la tasa (se pueden corregir a mano después)
+  const recalcBs = ()=>{
+    const m = parseFloat(v('monto').value), t = parseFloat(v('tasa').value);
+    if(m > 0 && t > 0) v('bs').value = Math.round(m * t * 100) / 100;
+  };
+  v('monto').addEventListener('input', recalcBs);
+  v('tasa').addEventListener('input', recalcBs);
+  host.querySelector('[data-x-cerrar]').onclick = ()=>{ host.innerHTML = ''; };
+  host.querySelector('[data-x-guardar]').onclick = async ev=>{
+    const btn = ev.target;
+    const fecha = v('fecha').value;
+    if(!fecha){ alert('Falta la fecha.'); return; }
+    if(!mesEstaAbierto(fecha)){ alert('La fecha tiene que caer en un mes abierto (' + periodosCache.filter(p=>p.estado === 'abierto').map(p=>mesLegible(p.id)).join(', ') + ').'); return; }
+    const monto = redondear2(parseFloat(v('monto').value));
+    if(!(monto > 0)){ alert('El monto debe ser mayor que cero.'); return; }
+    const tasa = v('tasa').value === '' ? null : Number(v('tasa').value);
+    const bs = v('bs').value === '' ? null : redondear2(parseFloat(v('bs').value));
+    const nuevoGasto = v('gasto') && v('gasto').value ? v('gasto').value : null;
+    const campos = {}, cambios = [];
+    const pon = (k, antes, despues, texto)=>{
+      if(String(antes ?? '') === String(despues ?? '')) return;
+      campos[k] = despues; cambios.push(texto + ': ' + (antes ?? '—') + ' → ' + (despues ?? '—'));
+    };
+    pon('fecha', e.fecha, fecha, 'fecha');
+    if(montoLibre && Math.abs(monto - Number(e.monto_usd)) > 0.004){ campos.monto_usd = monto; cambios.push('monto: ' + fmtMoney(Number(e.monto_usd)) + ' → ' + fmtMoney(monto)); }
+    const tasaAntes = e.tasa_bcv == null ? null : Number(e.tasa_bcv);
+    if(tasaAntes !== tasa){ campos.tasa_bcv = tasa; cambios.push('tasa: ' + (tasaAntes ?? '—') + ' → ' + (tasa ?? '—')); }
+    const bsAntes = e.monto_bs == null ? null : Number(e.monto_bs);
+    if(bsAntes !== bs){ campos.monto_bs = bs; cambios.push('Bs: ' + (bsAntes != null ? fmt2(bsAntes) : '—') + ' → ' + (bs != null ? fmt2(bs) : '—')); }
+    pon('forma_pago', e.forma_pago, v('forma').value, 'forma');
+    pon('referencia', e.referencia, v('ref').value.trim() || null, 'referencia');
+    pon('nota', e.nota, v('nota').value.trim() || null, 'nota');
+    // que el pago no quede por encima de lo que se debe
+    const montoFinal = campos.monto_usd ?? Number(e.monto_usd);
+    if(nuevoGasto){
+      const dest = porPagar.find(p=>p.gasto_id === nuevoGasto);
+      if(!dest || dest.pendiente < montoFinal - 0.005){ alert('Ese gasto debe ' + fmtMoney(dest ? dest.pendiente : 0) + ', menos que este pago.'); return; }
+      campos.gasto_id = nuevoGasto;
+      campos.concepto = dest.concepto;
+      cambios.push('pasa a pagar: ' + dest.concepto);
+    } else if(e.tipo === 'gasto' && gasto && !deFactura && campos.monto_usd != null){
+      const otros = pagadoDeGasto(gasto.id) - Number(e.monto_usd);
+      if(otros + montoFinal > Number(gasto.monto) + 0.005){
+        alert('El gasto «' + gasto.descripcion + '» es de ' + fmtMoney(Number(gasto.monto)) + (otros > 0.005 ? ' y ya tiene otros pagos por ' + fmtMoney(otros) : '')
+          + '. Con ' + fmtMoney(montoFinal) + ' quedaría pagado de más: corrige primero el monto del gasto (su botón 🧾).');
+        return;
+      }
+    } else if(deFactura && campos.monto_usd != null){
+      const saldoFac = factura ? Number(factura.saldo) : 0;
+      if(montoFinal - Number(e.monto_usd) > saldoFac + 0.005){
+        alert('La factura solo debe ' + fmtMoney(saldoFac) + ' más: este pago no puede subir a ' + fmtMoney(montoFinal) + '. Corrige primero el monto de la factura.');
+        return;
+      }
+    }
+    if(!cambios.length){ host.innerHTML = ''; return; }
+    if(!confirm('Vas a corregir el pago ' + (e.numero_control || '') + ' «' + e.concepto + '»:\n\n• ' + cambios.join('\n• ')
+        + (movs.length && (campos.monto_bs !== undefined || campos.fecha) ? '\n\nOjo: está enlazado a un movimiento del banco.' : '')
+        + '\n\nQueda en la Auditoría. ¿Sigo?')) return;
+    btn.disabled = true; btn.textContent = 'Guardando…';
+    try{
+      // el gasto que nació de pagar una factura vale lo pagado: se mueve junto con el pago
+      if(deFactura && campos.monto_usd != null){
+        const r = await db.from('gastos').update({monto: campos.monto_usd}).eq('id', gasto.id);
+        if(r.error) throw new Error('No se pudo ajustar el gasto de la factura: ' + r.error.message);
+      }
+      const { error } = await db.from('egresos').update(campos).eq('id', e.id);
+      if(error){
+        if(deFactura && campos.monto_usd != null) await db.from('gastos').update({monto: gasto.monto}).eq('id', gasto.id);
+        throw new Error(error.message);
+      }
+      await alTerminar();
+    }catch(err){ btn.disabled = false; btn.textContent = '💾 Guardar cambios'; alert('No se pudo guardar: ' + (err.message || err)); }
+  };
+}
+
+function renderEgresosSeccion(body){
+  const fmt2 =n=>(Number(n)||0).toLocaleString('es-VE', {minimumFractionDigits:2, maximumFractionDigits:2});
   const sec = document.createElement('div');
   sec.style.marginTop = '16px';
   sec.innerHTML = '<h3 class="section tituloCuenta" style="--c:#d35400;"><span class="tcIcono">💸</span>Pagos a proveedores</h3>';
@@ -6204,7 +6386,9 @@ function renderEgresosSeccion(body){
             + (e.nota ? '<br><span style="color:var(--sub);font-size:11px;">' + esc(e.nota) + '</span>' : '') + '</span>'
             + '<span>' + fmtMoney(Number(e.monto_usd)) + (e.monto_bs ? ' <span style="color:var(--sub);font-size:11px;">Bs ' + fmt2(e.monto_bs) + '</span>' : '')
             + ' <button class="accionBtn" data-comprobante="' + e.id + '" title="Comprobante de pago en PDF, por correo o WhatsApp">🧾</button>'
+            + (esMaster() && mesEstaAbierto(e.fecha) ? ' <button class="accionBtn" data-editar-egreso="' + e.id + '" title="Corregir este pago (administrador)">✏️</button>' : '')
             + (puedeEditar() ? ' <button class="accionBtn" data-borrar-egreso="' + e.id + '" title="Anular este pago">✕</button>' : '') + '</span></div>'
+            + '<div data-editar-egreso-host="' + e.id + '"></div>'
             + '<div data-comprobante-host="' + e.id + '"></div>').join('')
         : '<div class="empty">Todavía no hay pagos este mes.</div>')
     + '<div class="presuControl"><span>' + mesLegible(mesActual) + ': cobrado a los vecinos ' + fmtMoney(cobradoMes) + (otrosIngresosMes.length ? ' + otros ingresos ' + fmtMoney(totalOtrosIngresos()) : '') + ' − pagado ' + fmtMoney(pagadoMesUsd)
@@ -6365,6 +6549,14 @@ function renderEgresosSeccion(body){
     if(host.innerHTML){ host.innerHTML = ''; return; }
     abrirComprobante(b.dataset.comprobante, host);
   }; });
+  sec.querySelectorAll('[data-editar-egreso]').forEach(b=>{
+    b.onclick = async ()=>{
+      const host = sec.querySelector('[data-editar-egreso-host="' + b.dataset.editarEgreso + '"]');
+      if(host.innerHTML){ host.innerHTML = ''; return; }
+      const e = egresosCache.find(x=>x.id === b.dataset.editarEgreso);
+      if(e) await abrirEdicionEgreso(e, host, refrescarCuentas);
+    };
+  });
   sec.querySelectorAll('[data-borrar-egreso]').forEach(b=>{
     b.onclick = async ()=>{
       if(!confirm('¿Anular este pago? El gasto vuelve a quedar por pagar (si era de una factura, el gasto se borra y la factura vuelve a deber).')) return;
@@ -7634,6 +7826,12 @@ function conectarPagoAdmin(cont, alTerminar){
   const leerPago = async id=>{
     const { data, error } = await db.from('pagos').select('*').eq('id', id).single();
     if(error){ alert('No se pudo leer el pago: ' + error.message); return null; }
+    // solo se corrige lo del mes abierto: lo de un mes emitido o cerrado ya salió en los recibos
+    if(!mesEstaAbierto(data.fecha)){
+      alert('Este cobro es del ' + data.fecha + ', de un mes que ya no está abierto, y ya salió en los recibos y estados de cuenta.\n\n'
+        + 'Para corregirlo, registra un ajuste en el mes abierto.');
+      return null;
+    }
     return data;
   };
   cont.querySelectorAll('[data-pago-del]').forEach(b=>{ b.onclick = async ()=>{
@@ -7654,6 +7852,7 @@ function conectarPagoAdmin(cont, alTerminar){
     if(!p) return;
     const formas = FORMAS_COBRO.slice();
     if(p.forma_pago && !formas.includes(p.forma_pago)) formas.unshift(p.forma_pago);
+    const movs = (await db.from('movimientos_banco').select('fecha, monto, referencia').eq('pago_id', p.id)).data || [];
     const host = document.createElement('div');
     host.dataset.pagoForm = p.id;
     host.style.cssText = 'border:1px solid var(--border);border-radius:8px;padding:4px 10px 8px;margin:4px 0 10px;';
@@ -7662,6 +7861,10 @@ function conectarPagoAdmin(cont, alTerminar){
           + esc(a.id) + ' · ' + esc(a.propietario||'') + '</option>').join('') + '</select></div>'
       + '<div class="form-row"><label>Monto</label><input type="number" step="0.01" min="0.01" data-c="monto" value="' + Number(p.monto).toFixed(2) + '"></div>'
       + '<div class="form-row"><label>Fecha</label><input type="date" data-c="fecha" value="' + escHtml(p.fecha) + '"></div>'
+      + '<div class="form-row two"><div><label>Tasa BCV (Bs por $)</label><input type="number" step="0.0001" data-c="tasa" value="' + (p.tasa_bcv != null ? Number(p.tasa_bcv) : '') + '"></div>'
+        + '<div><label>Monto en Bs</label><input type="number" step="0.01" data-c="bs" value="' + (p.monto_bs != null ? Number(p.monto_bs) : '') + '"></div></div>'
+      + (movs.length ? '<div class="assumption" style="margin-top:0;">🏦 Está enlazado al banco: ' + movs.map(m=>escHtml(m.fecha) + ' · ' + fmtBs(Math.abs(Number(m.monto))) + (m.referencia ? ' · #' + escHtml(m.referencia) : '')).join('; ')
+          + '. Si cambias los Bs, ya no van a coincidir con el banco.</div>' : '')
       + '<div class="form-row"><label>Forma</label><select data-c="forma_pago">' + formas.map(f=>'<option' + (f === p.forma_pago ? ' selected' : '') + '>' + escHtml(f) + '</option>').join('') + '</select></div>'
       + '<div class="form-row"><label>Banco</label><input type="text" data-c="banco" value="' + escHtml(p.banco||'') + '"></div>'
       + '<div class="form-row"><label>Referencia</label><input type="text" data-c="referencia" value="' + escHtml(p.referencia||'') + '"></div>'
@@ -7669,16 +7872,54 @@ function conectarPagoAdmin(cont, alTerminar){
       + '<button class="chip" data-c-guardar style="background:var(--accent);color:#fff;width:100%;margin-top:4px;">💾 Guardar corrección</button>'
       + '<div class="assumption">Al guardar, los pagos del apartamento se vuelven a repartir entre sus recibos, del más viejo al más nuevo. La corrección queda en la auditoría.</div>';
     fila.after(host);
+    const vIn = c=>host.querySelector('[data-c="' + c + '"]');
+    // los Bs se recalculan solos al cambiar el monto o la tasa (se pueden corregir a mano después)
+    const recalcBs = ()=>{
+      const m = parseFloat(vIn('monto').value), t = parseFloat(vIn('tasa').value);
+      if(m > 0 && t > 0) vIn('bs').value = Math.round(m * t * 100) / 100;
+    };
+    vIn('monto').addEventListener('input', recalcBs);
+    vIn('tasa').addEventListener('input', recalcBs);
     host.querySelector('[data-c-guardar]').onclick = async e=>{
-      const v = c=>host.querySelector('[data-c="' + c + '"]').value.trim();
-      const monto = parseFloat(v('monto'));
+      const v = c=>vIn(c).value.trim();
+      const monto = redondear2(parseFloat(v('monto')));
       if(!(monto > 0)){ alert('El monto debe ser mayor que cero.'); return; }
+      const fecha = v('fecha') || p.fecha;
+      if(!mesEstaAbierto(fecha)){ alert('La fecha tiene que caer en un mes abierto (' + periodosCache.filter(x=>x.estado === 'abierto').map(x=>mesLegible(x.id)).join(', ') + ').'); return; }
+      const tasa = v('tasa') === '' ? null : Number(v('tasa'));
+      const bs = v('bs') === '' ? null : redondear2(parseFloat(v('bs')));
+      const tasaAntes = p.tasa_bcv == null ? null : Number(p.tasa_bcv);
+      const bsAntes = p.monto_bs == null ? null : Number(p.monto_bs);
+      const cambiaBs = tasa !== tasaAntes || bs !== bsAntes;
+      let nota = v('nota');
+      // la nota automática "Pagó Bs … a tasa BCV …" se rehace con los datos nuevos
+      if(cambiaBs && (!nota || /^Pagó Bs /.test(nota))) nota = bs ? 'Pagó ' + fmtBs(bs) + (tasa ? ' a tasa BCV ' + tasa : '') : '';
+      const cambios = [];
+      const anota = (texto, antes, despues)=>{ if(String(antes ?? '') !== String(despues ?? '')) cambios.push(texto + ': ' + (antes || '—') + ' → ' + (despues || '—')); };
+      anota('apartamento', p.apartamento_id, v('apto'));
+      if(Math.abs(monto - Number(p.monto)) > 0.004) cambios.push('monto: ' + fmtMoney(Number(p.monto)) + ' → ' + fmtMoney(monto));
+      anota('fecha', p.fecha, fecha);
+      if(tasa !== tasaAntes) cambios.push('tasa: ' + (tasaAntes ?? '—') + ' → ' + (tasa ?? '—'));
+      if(bs !== bsAntes) cambios.push('Bs: ' + (bsAntes != null ? fmtBs(bsAntes) : '—') + ' → ' + (bs != null ? fmtBs(bs) : '—'));
+      anota('forma', p.forma_pago, v('forma_pago'));
+      anota('banco', p.banco, v('banco') || null);
+      anota('referencia', p.referencia, v('referencia') || null);
+      anota('nota', p.nota, nota || null);
+      if(!cambios.length){ host.remove(); return; }
+      if(!confirm('Vas a corregir el cobro ' + (p.numero_control || '') + ' del ' + p.apartamento_id + ':\n\n• ' + cambios.join('\n• ')
+          + (movs.length && bs !== bsAntes ? '\n\nOjo: está enlazado a un movimiento del banco.' : '')
+          + '\n\nLos pagos del apartamento se vuelven a repartir entre sus recibos. Queda en la Auditoría. ¿Sigo?')) return;
       e.target.disabled = true;
       const { error } = await db.rpc('corregir_pago', {
-        p_pago: p.id, p_apto: v('apto'), p_fecha: v('fecha') || null, p_monto: monto,
-        p_forma: v('forma_pago'), p_banco: v('banco'), p_referencia: v('referencia'), p_nota: v('nota')
+        p_pago: p.id, p_apto: v('apto'), p_fecha: fecha, p_monto: monto,
+        p_forma: v('forma_pago'), p_banco: v('banco'), p_referencia: v('referencia'), p_nota: nota
       });
       if(error){ e.target.disabled = false; alert('No se pudo guardar: ' + traducirErrorPago(error.message)); return; }
+      // la tasa y los Bs no cambian el reparto: van aparte (corregir_pago no los recibe)
+      if(cambiaBs){
+        const r = await db.from('pagos').update({tasa_bcv: tasa, monto_bs: bs}).eq('id', p.id);
+        if(r.error) alert('El cobro se corrigió, pero no la tasa ni los Bs: ' + r.error.message);
+      }
       await alTerminar();
     };
   }; });
@@ -9906,6 +10147,26 @@ async function abrirSoporteGasto(g, host, mesAbierto, alTerminar, tabla){
   tabla = tabla || 'gastos';
   const prov = g.proveedor_id ? (await db.from('proveedores').select('id, nombre, rif').eq('id', g.proveedor_id).maybeSingle()).data : null;
   const refs = soporteEsBanco(g) ? refsDeGasto(g) : [];
+  // el administrador corrige también monto, fecha y si se reparte (solo con el mes abierto);
+  // la base lo deja igual a la tesorería (sql/28), así que esto solo abre la pantalla
+  const esFactura = tabla === 'facturas_por_pagar';
+  const corrige = esMaster() && mesAbierto;
+  const pagadoYa = esFactura ? Number(g.pagado) || 0 : pagadoDeGasto(g.id);
+  // el gasto que nació del pago de una factura vale lo que se pagó: su monto se corrige en el pago
+  const montoFijo = !esFactura && !!g.factura_id;
+  const camposAdmin = !corrige ? '' :
+      '<div style="border:1px dashed var(--accent);border-radius:8px;padding:2px 8px 6px;margin:8px 0 4px;">'
+    + '<div class="assumption" style="margin:4px 0;">✏️ <b>Corrección del administrador</b>: queda en la Auditoría con el antes y el después.</div>'
+    + '<div class="form-row two"><div><label>Fecha</label><input type="date" data-s="fecha" value="' + escHtml(g.fecha || '') + '"></div>'
+      + (esFactura ? '<div><label>Vence</label><input type="date" data-s="vence" value="' + escHtml(g.vence_el || '') + '"></div>'
+                   : '<div><label>Monto ($)</label><input type="number" step="0.01" data-s="monto" value="' + (Number(g.monto) || 0) + '"' + (montoFijo ? ' disabled' : '') + '></div>')
+      + '</div>'
+    + (esFactura ? '<div class="form-row"><label>Monto de la factura ($)</label><input type="number" step="0.01" min="0.01" data-s="monto" value="' + (Number(g.monto) || 0) + '"></div>' : '')
+    + (montoFijo ? '<div class="assumption" style="margin-top:0;">Este gasto salió del pago de una factura: su monto es lo que se pagó. Si está mal, corrige el pago.</div>' : '')
+    + (pagadoYa > 0.005 ? '<div class="assumption" style="margin-top:0;">Ya tiene pagado ' + fmtMoney(pagadoYa) + ': el monto no puede quedar por debajo de eso.</div>' : '')
+    + '<div class="form-row"><label title="Desmárcalo si sale del fondo de reserva o de un proyecto">Se reparte a los vecinos</label>'
+      + '<input type="checkbox" data-s="prorrateable"' + (g.prorrateable ? ' checked' : '') + ' style="width:auto;"></div>'
+    + '</div>';
   host.innerHTML = '<div style="border:1px solid var(--border);border-radius:8px;padding:4px 10px 8px;margin:2px 0 10px;">'
     + (soporteEsBanco(g) ? '<div class="assumption" style="margin-top:6px;">🏦 Este gasto no lleva factura: el banco no la da. Su soporte son las referencias de los movimientos del banco'
         + (refs.length ? ':<br>' + refs.map(m=>'<b>' + esc(m.referencia || 's/ref') + '</b> · ' + esc(m.fecha) + ' · ' + fmtBs(Math.abs(Number(m.monto)))).join('<br>')
@@ -9914,14 +10175,16 @@ async function abrirSoporteGasto(g, host, mesAbierto, alTerminar, tabla){
     + '<div class="form-row"><label>Descripción</label><input type="text" data-s="descripcion" value="' + escHtml(g.descripcion || '') + '"></div>'
     + (mesAbierto ? '<div class="form-row"><label>Categoría</label><select data-s="categoria">'
         + categoriasCache.map(c=>'<option value="' + c.id + '"' + (c.id === g.categoria_id ? ' selected' : '') + '>' + esc(c.nombre) + '</option>').join('') + '</select></div>' : '')
+    + camposAdmin
     + '<div class="form-row two"><div><label>Proveedor</label><input type="text" data-s="proveedor" list="dlProveedores" value="' + escHtml(g.proveedor || (prov && prov.nombre) || '') + '" placeholder="Nombre de quien cobró"></div>'
       + '<div><label>RIF o cédula</label><input type="text" data-s="rif" value="' + escHtml((prov && prov.rif) || '') + '" placeholder="J-12345678-9 o V-12345678"></div></div>'
     + '<div class="form-row"><label>N.º de factura o recibo</label><input type="text" data-s="documento" value="' + escHtml(g.documento || '') + '" placeholder="Si no factura, “Recibo firmado”"></div>'
     + '<div class="form-row"><label>Foto o PDF</label><input type="file" data-s="archivo" accept="image/*,application/pdf"></div>'
     + (g.comprobante_url ? '<div class="assumption" style="margin-top:0;">📎 Ya tiene un archivo: <a href="#" data-s-ver style="color:var(--accent);font-weight:700;">verlo</a>'
         + ' · <a href="#" data-s-quitar style="color:var(--red);">quitarlo</a>. Si eliges otro, lo reemplaza.</div>' : '')
-    + '<button class="chip" data-s-guardar style="background:var(--accent);color:#fff;width:100%;margin-top:4px;">💾 Guardar soporte</button>'
-    + '<div class="assumption">El monto' + (mesAbierto ? ' no se cambia aquí: si está mal, borra el gasto y cárgalo de nuevo.' : ', la categoría y si se reparte ya no se cambian: el mes no está abierto.') + '</div></div>';
+    + '<button class="chip" data-s-guardar style="background:var(--accent);color:#fff;width:100%;margin-top:4px;">💾 ' + (corrige ? 'Guardar cambios' : 'Guardar soporte') + '</button>'
+    + (corrige ? '' : '<div class="assumption">El monto' + (mesAbierto ? ' no se cambia aquí: si está mal, borra el gasto y cárgalo de nuevo, o pídeselo al administrador.' : ', la categoría y si se reparte ya no se cambian: el mes no está abierto.') + '</div>')
+    + '</div>';
   if(typeof cargarNombresProveedores === 'function') cargarNombresProveedores();
   const v = k=>host.querySelector('[data-s="' + k + '"]');
   const ver = host.querySelector('[data-s-ver]');
@@ -9939,10 +10202,33 @@ async function abrirSoporteGasto(g, host, mesAbierto, alTerminar, tabla){
     const btn = e.target;
     const desc = v('descripcion').value.trim();
     if(!desc){ alert('El gasto necesita una descripción.'); return; }
+    const campos = {descripcion: desc, documento: v('documento').value.trim() || null};
+    if(v('categoria')) campos.categoria_id = v('categoria').value;
+    if(corrige){
+      const cambios = [];
+      const fecha = v('fecha').value;
+      if(!fecha){ alert('Falta la fecha.'); return; }
+      if(fecha !== (g.fecha || '')){ campos.fecha = fecha; cambios.push('fecha ' + (g.fecha || '—') + ' → ' + fecha); }
+      if(esFactura){
+        const vence = v('vence').value;
+        if(!vence || vence < fecha){ alert('El vencimiento no puede faltar ni ser antes de la fecha de la factura.'); return; }
+        if(vence !== (g.vence_el || '')){ campos.vence_el = vence; cambios.push('vence ' + (g.vence_el || '—') + ' → ' + vence); }
+      }
+      if(!montoFijo){
+        const monto = redondear2(parseFloat(v('monto').value));
+        if(!monto || (esFactura && monto <= 0)){ alert(esFactura ? 'El monto de la factura debe ser mayor que cero.' : 'El monto no puede ser cero.'); return; }
+        if(pagadoYa > 0.005 && monto < pagadoYa - 0.005){
+          alert('Ya se pagaron ' + fmtMoney(pagadoYa) + ' de este ' + (esFactura ? 'factura' : 'gasto') + '. El monto no puede quedar por debajo: anula o corrige primero el pago en Pagos.');
+          return;
+        }
+        if(Math.abs(monto - Number(g.monto)) > 0.004){ campos.monto = monto; cambios.push('monto ' + fmtMoney(Number(g.monto)) + ' → ' + fmtMoney(monto)); }
+      }
+      const prorr = v('prorrateable').checked;
+      if(prorr !== !!g.prorrateable){ campos.prorrateable = prorr; cambios.push(prorr ? 'ahora se reparte a los vecinos' : 'ya no se reparte a los vecinos'); }
+      if(cambios.length && !confirm('Vas a corregir «' + (g.descripcion || '') + '»:\n\n• ' + cambios.join('\n• ') + '\n\nQueda en la Auditoría. ¿Sigo?')) return;
+    }
     btn.disabled = true; btn.textContent = 'Guardando…';
     try{
-      const campos = {descripcion: desc, documento: v('documento').value.trim() || null};
-      if(v('categoria')) campos.categoria_id = v('categoria').value;
       const nombreProv = v('proveedor').value.trim();
       campos.proveedor = nombreProv || null;
       campos.proveedor_id = nombreProv ? await fichaProveedor(nombreProv) : null;
@@ -9964,7 +10250,7 @@ async function abrirSoporteGasto(g, host, mesAbierto, alTerminar, tabla){
       if(tabla === 'facturas_por_pagar' && campos.comprobante_url)
         await db.from('gastos').update({comprobante_url: campos.comprobante_url}).eq('factura_id', g.id).is('comprobante_url', null);
       await alTerminar();
-    }catch(err){ btn.disabled = false; btn.textContent = '💾 Guardar soporte'; alert('No se pudo guardar: ' + (err.message || err)); }
+    }catch(err){ btn.disabled = false; btn.textContent = corrige ? '💾 Guardar cambios' : '💾 Guardar soporte'; alert('No se pudo guardar: ' + (err.message || err)); }
   };
 }
 
