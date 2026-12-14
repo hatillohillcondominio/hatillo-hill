@@ -946,6 +946,71 @@ new MutationObserver(()=>{
   buscaPendiente = setTimeout(()=>{ buscaPendiente = null; try{ buscaRevisar(); }catch(e){ console.warn('buscadores', e); } }, 120);
 }).observe(document.documentElement, {childList: true, subtree: true});
 
+// ---------- casillas de montos en formato venezolano ----------
+// Chrome muestra y acepta los decimales según el idioma de cada PC: en una PC en inglés
+// "5416,67" no vale y los montos se confundían. Toda casilla numérica pasa a ser de texto:
+// se escribe 5.416,67 (o 5416,67) y el programa sigue leyendo .value como "5416.67".
+// Una coma siempre es decimal; un punto seguido de 3 cifras es de miles, salvo en las
+// casillas de más de 2 decimales (tasa BCV, cantidades), donde un punto solo es decimal.
+const NUM_VE = {
+  get: Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').get,
+  set: Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set
+};
+function numVeLeer(texto, finos){
+  let t = String(texto == null ? '' : texto).replace(/\s|\$|bs\.?/gi, '');
+  if(!t) return '';
+  if(t.includes(',')) t = t.replace(/\./g, '').replace(',', '.');
+  else if((t.match(/\./g) || []).length > 1) t = t.replace(/\./g, '');
+  else if(!finos && /^-?\d{1,3}\.\d{3}$/.test(t)) t = t.replace('.', '');
+  if(!/^-?(\d+\.?\d*|\.\d+)$/.test(t)) return '';
+  return t;
+}
+// muestra el número con coma decimal y los mismos decimales que trae (hasta 4);
+// sin punto de miles en las casillas finas, donde un punto se leería como decimal
+function numVeMostrar(canonico, finos){
+  if(canonico === '' || canonico == null) return '';
+  const n = Number(canonico);
+  if(!isFinite(n)) return '';
+  const dec = Math.min(4, (String(canonico).split('.')[1] || '').length);
+  return n.toLocaleString('es-VE', {minimumFractionDigits: dec, maximumFractionDigits: dec, useGrouping: !finos});
+}
+function numVeConvertir(el){
+  if(el.dataset.numVe) return;
+  el.dataset.numVe = '1';
+  const paso = parseFloat(el.getAttribute('step'));
+  const finos = paso > 0 && paso < 0.01;               // tasa BCV, cantidades de inventario
+  const canonicoAntes = NUM_VE.get.call(el);           // lo que traía (siempre con punto)
+  el.type = 'text';
+  el.setAttribute('inputmode', 'decimal');
+  el.setAttribute('autocomplete', 'off');
+  Object.defineProperty(el, 'value', {
+    configurable: true,
+    get(){ return numVeLeer(NUM_VE.get.call(el), finos); },
+    set(v){ NUM_VE.set.call(el, numVeMostrar(v == null ? '' : String(v), finos)); }
+  });
+  el.value = canonicoAntes;
+  // al salir de la casilla se ve cómo quedó leído: 141824.07 → 141.824,07
+  el.addEventListener('blur', ()=>{
+    const crudo = NUM_VE.get.call(el);
+    if(!crudo) return;
+    const c = numVeLeer(crudo, finos);
+    el.style.outline = c === '' ? '2px solid var(--red)' : '';
+    if(c !== '') el.value = c;
+  });
+}
+function numVeRevisar(raiz){
+  (raiz.querySelectorAll ? raiz : document).querySelectorAll('input[type="number"]').forEach(numVeConvertir);
+}
+new MutationObserver(lista=>{
+  lista.forEach(m=>m.addedNodes.forEach(n=>{
+    if(n.nodeType !== 1) return;
+    if(n.matches && n.matches('input[type="number"]')) numVeConvertir(n);
+    else numVeRevisar(n);
+  }));
+}).observe(document.documentElement, {childList: true, subtree: true});
+numVeRevisar(document);
+document.addEventListener('DOMContentLoaded', ()=>numVeRevisar(document));
+
 function avisoBase(msg, esError){
   const btn = document.getElementById('btnSesion');
   if(!btn) return;
@@ -2144,11 +2209,11 @@ async function pintarSaldoApto(aptId, host){
 function mensajePagoRecibido(av, apt){
   const d = findDeuda(apt);
   const debe = d ? Number(d.monto) || 0 : 0;
-  const saldo = debe > 0.005 ? 'Saldo pendiente: $' + debe.toFixed(2) + '.'
-    : av.favor > 0.005 ? 'Su apartamento queda al día, con un saldo a favor de $' + av.favor.toFixed(2) + ' que se aplicará a su próximo recibo.'
+  const saldo = debe > 0.005 ? 'Saldo pendiente: $' + fmtNum2(debe) + '.'
+    : av.favor > 0.005 ? 'Su apartamento queda al día, con un saldo a favor de $' + fmtNum2(av.favor) + ' que se aplicará a su próximo recibo.'
     : 'Su apartamento queda al día.';
   return fillTemplate(plantillaWA('whatsapp_tpl_pago_recibido'), {
-    nombre: apt.propietario || '', id: apt.id, monto: Number(av.monto).toFixed(2),
+    nombre: apt.propietario || '', id: apt.id, monto: fmtNum2(Number(av.monto)),
     bs: Number(av.monto_bs) > 0 ? ' (' + fmtBs(Number(av.monto_bs)) + ')' : '',
     forma: av.forma_pago || '', referencia: av.referencia ? ', ref. ' + av.referencia : '',
     fecha: fechaCorta(av.fecha || new Date().toISOString().slice(0,10)),
@@ -2284,7 +2349,7 @@ async function detallePagosDeuda(pagos){
     let acum = 0;
     xs.forEach(x=>{ const k = x.pago_id + '|' + rid; const ini = acum; acum += Number(x.monto); tramo[k] = [ini, acum]; });
   });
-  const dinero = n=>'$' + (Math.round(n * 100) / 100).toFixed(2);
+  const dinero = n=>'$' + fmtNum2((Math.round(n * 100) / 100));
   pagos.forEach(p=>{
     const partes = [];
     let aplicado = 0;
@@ -2323,9 +2388,9 @@ function mensajeAbogada(p){
   const det = cobranza.detalle[p.id];
   return fillTemplate(plantillaWA('whatsapp_tpl_aviso_abogada'), {
     abogada: (cobranza.abogada && cobranza.abogada.nombre) || '', id: apt.id, propietario: apt.propietario || '',
-    monto: Number(p.monto).toFixed(2), bs: Number(p.monto_bs) > 0 ? ' (' + fmtBs(Number(p.monto_bs)) + ')' : '',
+    monto: fmtNum2(Number(p.monto)), bs: Number(p.monto_bs) > 0 ? ' (' + fmtBs(Number(p.monto_bs)) + ')' : '',
     fecha: fechaCorta(p.fecha), forma: p.forma_pago || '', referencia: p.referencia || 'sin referencia',
-    detalle: det ? det.texto : '', saldo: debe > 0.005 ? 'Saldo pendiente hoy: $' + debe.toFixed(2) + (d.meses != null ? ' (' + d.meses + ' mes(es))' : '') + '.' : 'Con este pago el apartamento queda al día.'
+    detalle: det ? det.texto : '', saldo: debe > 0.005 ? 'Saldo pendiente hoy: $' + fmtNum2(debe) + (d.meses != null ? ' (' + d.meses + ' mes(es))' : '') + '.' : 'Con este pago el apartamento queda al día.'
   });
 }
 async function marcarAvisoAbogada(pagoId, medio){
@@ -2520,7 +2585,7 @@ function buildCobroMessage(a, d, projDebts){
     msg = fillTemplate(plantillaWA('whatsapp_tpl_al_dia'), {nombre:a.propietario||'', id:a.id});
   }
   if(projDebts.length){
-    const lineas = projDebts.map(pd=>pd.nombre+': $'+pd.monto.toFixed(2)+' pendiente').join(' · ');
+    const lineas = projDebts.map(pd=>pd.nombre+': $'+fmtNum2(pd.monto)+' pendiente').join(' · ');
     msg += ' ' + fillTemplate(plantillaWA('whatsapp_tpl_proyectos'), {proyectos: lineas});
   }
   return msg;
@@ -4524,14 +4589,12 @@ function pasivosLottt(e){
 // pago = {fecha, forma_pago, tasa_bcv} del egreso registrado (si lo hay)
 function mensajeReciboEmpleado(e, lin, periodoId, q, pago){
   const f2 = n=>(Number(n)||0).toLocaleString('es-VE', {minimumFractionDigits:2, maximumFractionDigits:2});
-  let total = 0;
-  const detalle = lin.filter(l=>l.aplica && l.tipo!=='aporte_patronal').map(l=>{
-    const v = partesQuincena(l)[q === 1 ? 0 : 1];
-    if(!(v > 0.004)) return null;
-    const resta = l.tipo==='deduccion' || l.tipo==='retencion';
-    total += resta ? -v : v;
-    return '• ' + l.concepto + ': ' + (resta ? '−' : '') + '$' + f2(v);
-  }).filter(Boolean).join('\n');
+  // un renglón por transferencia, ya con su parte de los descuentos (igual que en Pagos)
+  const conceptos = conceptosPagoQuincena(lin, q);
+  const total = conceptos.reduce((s, p)=>s + p.monto, 0);
+  const detalle = conceptos.map(p=>'• ' + p.concepto + ': $' + f2(p.monto)
+    + (p.descuento > 0.004 ? ' ($' + f2(p.bruto) + p.descuentos.map(d=>' − $' + f2(d.monto) + ' ' + (d.acordado ? 'cuota del préstamo' : d.concepto)).join('') + ')' : ''))
+    .join('\n');
   const tasa = pago && Number(pago.tasa_bcv) || 0;
   const fecha = pago && pago.fecha ? pago.fecha.split('-').reverse().join('/') : new Date().toLocaleDateString('es-VE');
   return fillTemplate(plantillaWA('whatsapp_tpl_pago_nomina'), {
@@ -4616,20 +4679,37 @@ let pagoMultiple = null;      // claves marcadas en "Pagar varias juntas" (null 
 let egresoConceptosCache = {};   // egreso_id -> [{concepto, monto_usd}]
 const conceptosDeEgreso = id=>egresoConceptosCache[id] || [];
 
-// que cobra el empleado el 15 y el 30, concepto por concepto
+// que cobra el empleado el 15 y el 30, renglón por renglón: cada renglón es UNA transferencia,
+// así que se muestra ya con su parte de la cuota del préstamo, de las faltas y de las retenciones
+// (el mismo reparto que usa Pagos: conceptosPagoQuincena)
 function cuadroQuincenas(lin, t, bs){
   const f2 = n=>(Number(n)||0).toLocaleString('es-VE', {minimumFractionDigits:2, maximumFractionDigits:2});
-  const filas = lin.filter(l=>l.aplica && l.tipo!=='aporte_patronal').map(l=>{
-    const resta = l.tipo==='deduccion' || l.tipo==='retencion';
-    const [a, b] = partesQuincena(l);
-    const celda = v=>'<td' + (resta && v ? ' style="color:#c1503f;"' : '') + '>' + (v ? (resta ? '−' : '') + f2(v) : '') + '</td>';
-    return '<tr><td style="text-align:left;' + (resta ? 'color:#c1503f;' : '') + '">' + esc(l.concepto) + '</td>' + celda(a) + celda(b) + '</tr>';
-  }).join('');
-  return '<div style="margin-top:8px;font-size:12px;font-weight:700;">🗓️ Qué se le paga el 15 y el 30</div>'
+  const qs = [conceptosPagoQuincena(lin, 1), conceptosPagoQuincena(lin, 2)];
+  const nombres = [];
+  qs.forEach(q=>q.forEach(p=>{ if(!nombres.includes(p.concepto)) nombres.push(p.concepto); }));
+  const quien = d=>d.acordado ? 'préstamo' : d.concepto;
+  const celda = p=>{
+    if(!p) return '<td></td>';
+    if(!(p.descuento > 0.004)) return '<td>' + f2(p.monto) + '</td>';
+    return '<td><b>' + f2(p.monto) + '</b><div style="font-size:10.5px;color:#c1503f;white-space:nowrap;">' + f2(p.bruto)
+      + p.descuentos.map(d=>' − ' + f2(d.monto) + ' ' + esc(quien(d))).join('') + '</div></td>';
+  };
+  const suma = q=>Math.round(q.reduce((s, p)=>s + p.monto, 0) * 100) / 100;
+  const tot = [suma(qs[0]), suma(qs[1])];
+  // lo que no cupo en ningún renglón (el descuento es mayor que lo que cobra esa quincena)
+  const falta = [Math.round((tot[0] - t.q1) * 100) / 100, Math.round((tot[1] - t.q2) * 100) / 100];
+  const cuotas = qs.map(q=>q.acordados || []);
+  return '<div style="margin-top:8px;font-size:12px;font-weight:700;">🗓️ Qué se le paga el 15 y el 30 (una transferencia por renglón)</div>'
     + '<div class="presuScroll"><table class="tablaPresu" style="margin-top:4px;"><thead><tr><th style="text-align:left;">Concepto</th><th>Día 15</th><th>Día 30</th></tr></thead><tbody>'
-    + filas
-    + '<tr style="font-weight:700;"><td style="text-align:left;">Cobra</td><td>' + fmtMoney(t.q1) + bs(t.q1) + '</td><td>' + fmtMoney(t.q2) + bs(t.q2) + '</td></tr>'
-    + '</tbody></table></div>';
+    + nombres.map(n=>'<tr><td style="text-align:left;">' + esc(n) + '</td>' + qs.map(q=>celda(q.find(p=>p.concepto === n))).join('') + '</tr>').join('')
+    + '<tr style="font-weight:700;"><td style="text-align:left;">Cobra</td><td>' + fmtMoney(tot[0]) + bs(tot[0]) + '</td><td>' + fmtMoney(tot[1]) + bs(tot[1]) + '</td></tr>'
+    + '</tbody></table></div>'
+    + (cuotas[0].length || cuotas[1].length
+        ? '<div style="font-size:11px;color:#c1503f;margin-top:4px;">' + [0, 1].map(i=>cuotas[i].map(c=>'Día ' + (i ? '30' : '15') + ': ' + fmtMoney(c.monto) + ' · ' + esc(c.nota)).join('<br>')).filter(Boolean).join('<br>')
+          + '<br>Ya está rebajado de los renglones de arriba.</div>' : '')
+    + (falta.some(x=>Math.abs(x) > 0.01)
+        ? '<div class="assumption" style="color:#c1503f;">⚠️ Los descuentos pasan de lo que cobra en la quincena: quedan '
+          + falta.map((x, i)=>Math.abs(x) > 0.01 ? fmtMoney(Math.abs(x)) + ' sin rebajar el ' + (i ? '30' : '15') : '').filter(Boolean).join(' y ') + '. Revisa la cuota o pásala a otra quincena.</div>' : '');
 }
 
 // formulario para descontar dias que no vino, un bono que pierde u otro descuento
@@ -4752,12 +4832,16 @@ function renderNominaSeccion(body){
       + '<div class="presuControl"><span>Costo de la nómina para el condominio (entra como gasto)</span><b>' + fmtMoney(tot.costo) + '</b></div>'
       + (cerrada
           ? '<div class="assumption">Nómina cerrada: ya llevó sus gastos a ' + mesLegible(mesActual) + '.</div>'
+            + (esMaster() && mesEstaAbierto(mesActual + '-01')
+                ? '<button class="chip" id="nomReabrir" style="background:var(--panel2);border:1px solid var(--border);width:100%;margin-top:6px;">↩️ Reabrir la nómina (administrador)</button>' : '')
           : '<div class="assumption">El costo es el del mes completo; lo que se paga en cada quincena está arriba. Las cuotas de préstamos registrados no bajan el costo: el préstamo no fue gasto, así que su devolución tampoco lo rebaja. '
             + 'Vacaciones, utilidades, prestaciones y el bono de fin de año se agregan el mes en que se pagan (botones ➕). '
             + 'Porcentajes: IVSS ' + ((nominaPct.ivss_patrono||0)*100) + ' % + ' + ((nominaPct.ivss_empleado||0)*100) + ' %, RPE '
             + ((nominaPct.rpe_patrono||0)*100) + ' % + ' + ((nominaPct.rpe_empleado||0)*100) + ' %, FAOV '
             + ((nominaPct.faov_patrono||0)*100) + ' % + ' + ((nominaPct.faov_empleado||0)*100) + ' % (patrono + empleado); se cambian abajo en «Porcentajes de ley».</div>'
-            + '<button class="chip" id="nomCerrar" style="background:var(--green);color:#fff;width:100%;margin-top:8px;">✅ Cerrar la nómina y llevarla a gastos</button>');
+            + (quincenaDisponible(mesActual, 2)
+                ? '<button class="chip" id="nomCerrar" style="background:var(--green);color:#fff;width:100%;margin-top:8px;">✅ Cerrar la nómina y llevarla a gastos</button>'
+                : '<div class="assumption">🔒 La nómina se cierra desde el ' + fechaCorta(quincenaDesde(mesActual, 2)) + ', cuando ya se puede pagar la 2da quincena. Hasta entonces solo se paga la del 15 (desde el ' + fechaCorta(quincenaDesde(mesActual, 1)) + ').</div>'));
   }
 
   // ----- empleados: ficha y conceptos fijos -----
@@ -4899,8 +4983,46 @@ function renderNominaSeccion(body){
       await trasCambio(e.id);
     };
   });
+  // el administrador deshace un cierre hecho antes de tiempo: anula los pagos de la 2da quincena
+  // y de ley (no los de la 1ra), quita los gastos que creó el cierre y deja la nómina abierta
+  const btnReabrir = document.getElementById('nomReabrir');
+  if(btnReabrir) btnReabrir.onclick = async ()=>{
+    const nom = nominaMes;
+    const pagos = egresosCache.filter(e=>e.nomina_id === nom.id && (e.tipo === 'nomina_q2' || e.tipo === 'nomina_ley'));
+    const ids = pagos.map(e=>e.id);
+    if(ids.length){
+      const mv = await db.from('movimientos_banco').select('id').in('egreso_id', ids);
+      if(mv.error){ alert('No se pudo revisar el banco: ' + mv.error.message); return; }
+      if((mv.data || []).length){ alert('Hay ' + mv.data.length + ' pago(s) de la 2da quincena o de ley enlazados al banco. Desenlázalos primero en Banco y vuelve a intentarlo.'); return; }
+    }
+    const gastosNom = (await db.from('gastos').select('id, descripcion, monto').eq('nomina_id', nom.id).eq('origen', 'nomina')).data || [];
+    if(!confirm('¿Reabrir la nómina de ' + mesLegible(nom.periodo_id) + '?\n\n'
+        + '• Se anulan ' + ids.length + ' pago(s) de la 2da quincena y de IVSS/RPE/FAOV'
+        + (ids.length ? ' por ' + fmtMoney(pagos.reduce((s, e)=>s + Number(e.monto_usd), 0)) : '') + '.\n'
+        + '• Se quitan ' + gastosNom.length + ' gasto(s) de nómina que creó el cierre'
+        + (gastosNom.length ? ' (' + fmtMoney(gastosNom.reduce((s, g)=>s + Number(g.monto), 0)) + ')' : '') + '.\n'
+        + '• Los pagos de la 1ra quincena se quedan como están.\n\n'
+        + 'La nómina vuelve a quedar abierta para corregirla y se cierra de nuevo desde el ' + fechaCorta(quincenaDesde(nom.periodo_id, 2)) + '. Queda en la Auditoría.')) return;
+    btnReabrir.disabled = true; btnReabrir.textContent = 'Reabriendo…';
+    try{
+      if(ids.length){
+        const r = await db.from('egresos').delete().in('id', ids);
+        if(r.error) throw new Error('no se pudieron anular los pagos: ' + r.error.message);
+      }
+      const u = await db.from('nominas').update({estado: 'abierta', gasto_id: null, cerrada_en: null, cerrada_por: null,
+        total_neto: 0, total_acumulados: 0}).eq('id', nom.id);
+      if(u.error) throw new Error('no se pudo reabrir: ' + u.error.message);
+      if(gastosNom.length){
+        const d = await db.from('gastos').delete().in('id', gastosNom.map(g=>g.id));
+        if(d.error) throw new Error('la nómina quedó abierta, pero no se pudieron quitar sus gastos: ' + d.error.message);
+      }
+      alert('Nómina de ' + mesLegible(nom.periodo_id) + ' reabierta.');
+    }catch(err){ alert('Error: ' + (err.message || err)); }
+    await refrescarCuentas();
+  };
   const btnCerrar = document.getElementById('nomCerrar');
   if(btnCerrar) btnCerrar.onclick = async ()=>{
+    if(!quincenaDisponible(mesActual, 2)){ alert('La nómina se cierra desde el ' + fechaCorta(quincenaDesde(mesActual, 2)) + '.'); return; }
     if(!confirm('Se cerrará la nómina de ' + mesLegible(mesActual) + ' y entrará a los gastos por '
                 + fmtMoney(tot.costo) + '.\n\nDespués ya no se podrán cambiar los montos. ¿Seguir?')) return;
     btnCerrar.disabled = true;
@@ -5216,7 +5338,7 @@ function pintarEmpleados(cont){
         const f = filas[Number(tr.dataset.fila)];
         tr.querySelectorAll('[data-c]').forEach(inp=>{
           const k = inp.dataset.c;
-          f[k] = inp.type==='checkbox' ? inp.checked : (inp.type==='number' ? (parseFloat(inp.value)||0) : inp.value.trim());
+          f[k] = inp.type==='checkbox' ? inp.checked : ((inp.type==='number' || inp.dataset.numVe) ? (parseFloat(inp.value)||0) : inp.value.trim());
         });
       });
     };
@@ -5391,7 +5513,7 @@ async function cargarCuentas(){
 
 // lo que se ha pagado y lo que falta por pagar, de todos los meses
 async function cargarEgresos(){
-  egresosCache = []; porPagar = []; cobradoMes = 0; egresosListos = false;
+  egresosCache = []; porPagar = []; quincenasEnEspera = []; cobradoMes = 0; egresosListos = false;
   const eg = await db.from('egresos').select('*').order('fecha', {ascending:false}).limit(1000);
   if(eg.error) return;
   egresosListos = true;
@@ -5454,7 +5576,12 @@ async function cargarEgresos(){
       const abierta = n.estado !== 'cerrada';
       [[1, 'nomina_q1', '1ra quincena' + (abierta ? ' (nómina abierta)' : ''), t.q1],
        [2, 'nomina_q2', '2da quincena', t.q2]
-      ].filter(([q])=>!abierta || q === 1).forEach(([q, tipo, nombreQ, totalQ])=>{
+      ].filter(([q])=>!abierta || q === 1).filter(([q, , nombreQ])=>{
+        // antes de su fecha la quincena no se puede pagar (ni cargar desde el banco)
+        if(quincenaDisponible(n.periodo_id, q)) return true;
+        quincenasEnEspera.push('Nómina ' + n.periodo_id + ' · ' + nombreQ + ': se paga desde el ' + fechaCorta(quincenaDesde(n.periodo_id, q)));
+        return false;
+      }).forEach(([q, tipo, nombreQ, totalQ])=>{
         const pagosQ = egresosCache.filter(e=>e.nomina_id===n.id && e.tipo===tipo);
         // pagos viejos de la quincena completa (sin empleado): se sigue como antes
         if(pagosQ.some(e=>!e.empleado_id)){
@@ -6039,7 +6166,8 @@ function cruzarCargaNomina(cn){
   const tolVarios = x=>Math.max(0.05, x * 0.002);   // varios conceptos en una transferencia: más estricto
   const candidatos = f=>{
     if(f.ya || f.usd == null) return [];
-    const libres = pool.filter(p=>!p.usado && (!f.emp || p.item.empleado_id === f.emp.id) && (!f.q || p.item.q === f.q));
+    const libres = pool.filter(p=>!p.usado && (!f.emp || p.item.empleado_id === f.emp.id) && (!f.q || p.item.q === f.q)
+      && (!p.item.q || quincenaDisponible(p.item.periodo, p.item.q, f.m.fecha)));
     const out = [];
     libres.forEach(p=>{ const d = Math.abs(p.pend - f.usd); if(d <= tol(p.pend)) out.push({combo: [p], dif: d}); });
     if(!out.length){
@@ -6097,7 +6225,8 @@ function cruzarCargaNomina(cn){
   filas.forEach(f=>{
     if(f.ya || f.usd == null) return;
     if(f.auto) f.opciones.push({combo: f.auto, texto: etiqueta(f.auto)});
-    pool.filter(p=>(!f.emp || p.item.empleado_id === f.emp.id) && !(f.auto && f.auto.length === 1 && f.auto[0] === p))
+    pool.filter(p=>(!f.emp || p.item.empleado_id === f.emp.id) && !(f.auto && f.auto.length === 1 && f.auto[0] === p)
+        && (!p.item.q || quincenaDisponible(p.item.periodo, p.item.q, f.m.fecha)))
       .forEach(p=>f.opciones.push({combo: [p], texto: etiqueta([p]), manual: true}));
     f.elegida = f.auto ? '0' : '';
   });
@@ -6190,6 +6319,15 @@ async function registrarCargaNomina(){
 }
 
 // ---------- corrección de un pago a proveedor (solo el administrador, solo meses abiertos) ----------
+// ---------- calendario de la nómina ----------
+// La 1ra quincena se paga desde el día 10 y la 2da desde el 25 de su mes (decisión del
+// usuario, 2026-12-14: se cargó la del 30 el día 14). Antes de esa fecha no aparece para
+// pagar, no entra desde el estado de cuenta y la nómina no se puede cerrar.
+const QUINCENA_DESDE = {1: 10, 2: 25};
+function quincenaDesde(periodo, q){ return periodo + '-' + String(QUINCENA_DESDE[q] || 1).padStart(2, '0'); }
+function hoyCaracasISO(){ return new Date().toLocaleString('sv-SE', {timeZone: 'America/Caracas'}).slice(0, 10); }
+function quincenaDisponible(periodo, q, fecha){ return (fecha || hoyCaracasISO()) >= quincenaDesde(periodo, q); }
+let quincenasEnEspera = [];   // las que todavía no se pueden pagar, para avisarlo en Pagos
 function mesEstaAbierto(fecha){
   const m = String(fecha || '').slice(0, 7);
   return periodosCache.some(p=>p.id === m && p.estado === 'abierto');
@@ -6378,6 +6516,7 @@ function renderEgresosSeccion(body){
             + '</span></div>' + (p.tipo === 'factura' ? '<div data-soporte-fhost="' + p.factura_id + '"></div>' : '')
             + (egresoAbierto===p.clave ? formPago(p) : '')).join('')
         : '<div class="empty">No hay nada pendiente por pagar.</div>')
+    + (quincenasEnEspera.length ? '<div class="assumption">📅 ' + quincenasEnEspera.map(esc).join('<br>📅 ') + '</div>' : '')
     + '<h3 class="section" style="margin-top:14px;">Pagado en ' + mesLegible(mesActual) + '</h3>'
     + (delMes.length
         ? delMes.map(e=>'<div class="comp-item"><span class="t">' + nControl(e) + esc(e.fecha) + ' · ' + esc(e.concepto)
@@ -6487,6 +6626,13 @@ function renderEgresosSeccion(body){
       if(!(monto > 0)){ alert(abierto.conceptos ? 'El total de esta transferencia debe ser mayor que cero: marca también los conceptos que cubren el descuento.' : 'Escribe el monto pagado.'); return; }
       const forma = document.getElementById('egForma').value, ref = document.getElementById('egRef').value.trim() || null;
       if(abierto.conceptos && forma !== 'Efectivo' && !ref){ alert('Falta la referencia de la transferencia.'); return; }
+      if(abierto.tipo === 'nomina_q1' || abierto.tipo === 'nomina_q2'){
+        const q = abierto.tipo === 'nomina_q1' ? 1 : 2, fechaPago = document.getElementById('egFecha').value || hoyCaracasISO();
+        if(!quincenaDisponible(abierto.periodo, q, fechaPago)){
+          alert('La ' + (q === 1 ? '1ra' : '2da') + ' quincena de ' + mesLegible(abierto.periodo) + ' se paga desde el ' + fechaCorta(quincenaDesde(abierto.periodo, q)) + '. Revisa la fecha del pago.');
+          return;
+        }
+      }
       const btn = document.getElementById('egConfirmar');
       btn.disabled = true;
       if(abierto.tipo === 'factura'){
@@ -6667,9 +6813,9 @@ function selloPagado(saldoRecibo){
 function mensajeRecibo(d){
   const rc = d.rc;
   return fillTemplate(plantillaWA('whatsapp_tpl_recibo'), {
-    nombre: d.apt.propietario || '', id: rc.apartamento_id, mes: mesLegible(rc.periodo_id), cuota: Number(rc.monto_total).toFixed(2),
-    saldo_anterior: Number(rc.saldo_anterior) > 0.005 ? ', saldo anterior $' + Number(rc.saldo_anterior).toFixed(2) : '',
-    total: d.deudaTotal.toFixed(2), vence: rc.vence_el ? '. Vence el ' + new Date(rc.vence_el + 'T12:00:00').toLocaleDateString('es-VE') : '',
+    nombre: d.apt.propietario || '', id: rc.apartamento_id, mes: mesLegible(rc.periodo_id), cuota: fmtNum2(Number(rc.monto_total)),
+    saldo_anterior: Number(rc.saldo_anterior) > 0.005 ? ', saldo anterior $' + fmtNum2(Number(rc.saldo_anterior)) : '',
+    total: fmtNum2(d.deudaTotal), vence: rc.vence_el ? '. Vence el ' + new Date(rc.vence_el + 'T12:00:00').toLocaleDateString('es-VE') : '',
     portal: new URL('portal.html', location.href).href
   });
 }
@@ -10811,8 +10957,8 @@ function renderListaTab(body){
   resumenBox.className = 'assumption';
   resumenBox.style.cssText = 'display:flex;flex-direction:column;gap:3px;margin-bottom:10px;';
   resumenBox.innerHTML =
-    '<div><b style="color:var(--text);">Deuda condominio:</b> $'+totalCondoDebt.toLocaleString(undefined,{maximumFractionDigits:2})+' ('+aptsConCondoDebt+' apto(s))</div>'+
-    '<div><b style="color:var(--text);">Deuda proyecto(s) en curso:</b> $'+totalProjDebt.toLocaleString(undefined,{maximumFractionDigits:2})+' ('+aptsConProjDebt+' apto(s))</div>';
+    '<div><b style="color:var(--text);">Deuda condominio:</b> $'+totalCondoDebt.toLocaleString('es-VE',{minimumFractionDigits:2, maximumFractionDigits:2})+' ('+aptsConCondoDebt+' apto(s))</div>'+
+    '<div><b style="color:var(--text);">Deuda proyecto(s) en curso:</b> $'+totalProjDebt.toLocaleString('es-VE',{minimumFractionDigits:2, maximumFractionDigits:2})+' ('+aptsConProjDebt+' apto(s))</div>';
   body.appendChild(resumenBox);
 
   const btnExportXls = document.createElement('button');
@@ -10892,7 +11038,7 @@ function renderList(body, q){
     const projDebts = proyectoDeudas(a.id);
     const tieneDeuda = !!d || projDebts.length>0;
     const deudaHtml = d ? '<div class="meta" style="color:#c1503f;">Deuda condominio: $'+(d.monto!=null?d.monto:'-')+(d.meses!=null?' ('+d.meses+' m)':'')+'</div>' : '';
-    const projDebtHtml = projDebts.map(pd=>'<div class="meta" style="color:#c9772f;">'+esc(pd.nombre)+': $'+pd.monto.toFixed(2)+' pendiente</div>').join('');
+    const projDebtHtml = projDebts.map(pd=>'<div class="meta" style="color:#c9772f;">'+esc(pd.nombre)+': $'+fmtNum2(pd.monto)+' pendiente</div>').join('');
     const dIcon = tieneDeuda ? '<span class="dIcon" title="Apartamento con deuda">D</span>' : '';
     const shellyIcon = a.shelly ? '<span class="shellyIcon" title="Ya tiene la app Shelly">✓</span>' : '';
     const cob = enCobranza(a);
@@ -11311,7 +11457,7 @@ function renderFichaMulta(pane){
     host.innerHTML = matches.length ? matches.map(f=>
       '<div class="comp-item" data-pick-falta="'+esc(f.id)+'" style="cursor:pointer;padding:6px 8px;margin-bottom:4px;">'
       + '<span class="t">'+esc(f.articulos_label)+' — '+esc(f.disposicion)+'</span>'
-      + '<span>'+(f.monto!=null?('$'+f.monto.toFixed(2)):'—')+'</span></div>'
+      + '<span>'+(f.monto!=null?('$'+fmtNum2(f.monto)):'—')+'</span></div>'
     ).join('') : '<div class="empty">Sin coincidencias.</div>';
   };
   host.addEventListener('click', (e)=>{
@@ -11830,7 +11976,7 @@ function renderConfigTab(body){
 
 // ---------- Reglamento (buscador de artículos y faltas) ----------
 function faltaMontoLabel(f){
-  return f.monto!=null ? ('$'+f.monto.toFixed(2)) : 'Sin multa fija';
+  return f.monto!=null ? ('$'+fmtNum2(f.monto)) : 'Sin multa fija';
 }
 function reglamentoFuenteLabel(fuente){
   return fuente==='legal' ? 'Reglamento legal' : (fuente==='mascotas' ? 'Reglamento de mascotas' : 'Convivencia y multas');
@@ -11892,7 +12038,7 @@ function multaEstadoBadge(m){
 }
 function buildMultaMsg(m){
   const apt = apartments.find(a=>a.id===m.apt_id);
-  return fillTemplate(whatsappTemplateMulta, {nombre: apt?apt.propietario:'', id: m.apt_id, articulo: m.articulos_label, falta: m.descripcion, monto: (m.monto||0).toFixed(2)})
+  return fillTemplate(whatsappTemplateMulta, {nombre: apt?apt.propietario:'', id: m.apt_id, articulo: m.articulos_label, falta: m.descripcion, monto: fmtNum2((m.monto||0))})
     + '\n\n' + fillTemplate(plantillaWA('whatsapp_tpl_multa_pie'), {portal: new URL('portal.html', location.href).href});
 }
 function multaCardHtml(m){
@@ -11901,7 +12047,7 @@ function multaCardHtml(m){
   return '<div class="card">'
     +'<div class="idrow"><span class="idlabel">'+esc(m.apt_id)+' · '+esc(apt?apt.propietario:'')+'</span>'+multaEstadoBadge(m)+'</div>'
     +'<div class="meta">'+esc(m.articulos_label)+' — '+esc(m.descripcion)+'</div>'
-    +'<div class="meta">$'+(m.monto||0).toFixed(2)+' · '+fecha+'</div>'
+    +'<div class="meta">$'+fmtNum2((m.monto||0))+' · '+fecha+'</div>'
     +'<div class="savebar" style="margin-top:8px;">'
     +(m.estado!=='pagada' ? '<button class="btn ghost" data-marcar-pagada="'+esc(m.id)+'" style="flex:1;">✓ Marcar pagada</button>' : '')
     +'<button class="btn ghost" data-reenviar="'+esc(m.id)+'" style="flex:1;">📲 Reenviar WhatsApp</button>'
@@ -11944,7 +12090,7 @@ function renderMultasTab(body){
     host.innerHTML = matches.length ? matches.map(f=>
       '<div class="comp-item" data-pick-falta="'+esc(f.id)+'" style="cursor:pointer;padding:6px 8px;border:1px solid var(--border);border-radius:7px;margin-bottom:4px;">'
       +'<span class="t">'+esc(f.articulos_label)+' — '+esc(f.disposicion)+'</span>'
-      +'<span>'+(f.monto!=null?('$'+f.monto.toFixed(2)):'—')+'</span>'
+      +'<span>'+(f.monto!=null?('$'+fmtNum2(f.monto)):'—')+'</span>'
       +'</div>'
     ).join('') : '<div class="empty">Sin coincidencias.</div>';
   }
@@ -12192,7 +12338,7 @@ function htmlTotalesFormaPago(p){
   const {filas, total} = totalesPorFormaPago(p);
   if(!filas.length) return '<div class="empty" style="padding:6px 0;">Sin abonos registrados todavía.</div>';
   // useGrouping 'always': en español el navegador no separa los miles de un numero de 4 cifras
-  const fmt = v=>'$'+v.toLocaleString(undefined,{minimumFractionDigits:2, maximumFractionDigits:2, useGrouping:'always'});
+  const fmt = v=>'$'+v.toLocaleString('es-VE',{minimumFractionDigits:2, maximumFractionDigits:2, useGrouping:'always'});
   return filas.map(g=>{
     const pct = total ? Math.round(g.monto/total*100) : 0;
     return '<div class="statline"><span>'+escHtml(g.titulo)+(g.n ? ' <span style="color:var(--dim);font-size:11px;">('+g.n+' abono'+(g.n===1?'':'s')+')</span>' : '')+'</span>'
@@ -12307,7 +12453,7 @@ function renderProyectoDetalle(body, p){
               +'</div>';
           }
           const fecha = new Date(h.fecha).toLocaleDateString('es-VE',{day:'2-digit',month:'short',year:'numeric'});
-          return '<div class="comp-item" style="padding-left:14px;"><span class="t">'+fecha+' · '+esc(h.forma_pago||'No especificado')+(h.nota && formaPideReferencia(h.forma_pago) ? ' · Ref. '+escHtml(h.nota) : '')+'</span><span>$'+(h.monto||0).toFixed(2)+' <button class="btn ghost" data-edit-hist data-apt="'+esc(ap.apt_id)+'" data-idx="'+idx+'" style="padding:1px 6px;font-size:10px;margin-left:6px;">✏️</button>'
+          return '<div class="comp-item" style="padding-left:14px;"><span class="t">'+fecha+' · '+esc(h.forma_pago||'No especificado')+(h.nota && formaPideReferencia(h.forma_pago) ? ' · Ref. '+escHtml(h.nota) : '')+'</span><span>$'+fmtNum2((h.monto||0))+' <button class="btn ghost" data-edit-hist data-apt="'+esc(ap.apt_id)+'" data-idx="'+idx+'" style="padding:1px 6px;font-size:10px;margin-left:6px;">✏️</button>'
             +(esMaster() ? '<button class="btn ghost" data-del-hist data-apt="'+esc(ap.apt_id)+'" data-idx="'+idx+'" title="Borrar este abono" style="padding:1px 6px;font-size:10px;margin-left:4px;color:#c1503f;">🗑️</button>' : '')
             +'</span></div>';
         }).join('')
@@ -12329,7 +12475,7 @@ function renderProyectoDetalle(body, p){
     return '<details open>'
       +'<summary style="cursor:pointer;display:flex;justify-content:space-between;align-items:center;padding:7px 9px;background:var(--panel2);border:1px solid var(--border);border-radius:7px;color:var(--text);font-size:12px;margin-bottom:2px;">'
       +'<span class="t">'+esc(ap.apt_id)+' · '+esc(apt?apt.propietario:'')+'</span>'
-      +'<span>$'+(ap.monto_pagado||0).toFixed(2)+' / $'+(ap.monto_aporte||0).toFixed(2)+' '+badge+'</span>'
+      +'<span>$'+fmtNum2((ap.monto_pagado||0))+' / $'+fmtNum2((ap.monto_aporte||0))+' '+badge+'</span>'
       +'</summary>'+historialHtml+'</details>';
   }
   function renderAportesList(q){
@@ -12360,8 +12506,8 @@ function renderProyectoDetalle(body, p){
       <button class="backbtn" id="btnBackProy">← Proyectos</button>
     </div>
     <div class="assumption">${esc(p.descripcion||'')}</div>
-    <div class="statline"><span>Presupuesto</span><b>$${(p.presupuesto_total||0).toLocaleString()}</b></div>
-    <div class="statline"><span>Recaudado</span><b id="proyRecaudado" style="color:#4f8f6a">$${recaudado.toLocaleString(undefined,{maximumFractionDigits:2})} (${pct}%)</b></div>
+    <div class="statline"><span>Presupuesto</span><b>$${(p.presupuesto_total||0).toLocaleString('es-VE')}</b></div>
+    <div class="statline"><span>Recaudado</span><b id="proyRecaudado" style="color:#4f8f6a">$${recaudado.toLocaleString('es-VE',{minimumFractionDigits:2, maximumFractionDigits:2})} (${pct}%)</b></div>
     <h3 class="section" style="margin-top:14px;">Recaudado por medio de pago</h3>
     <div id="proyPorForma">${htmlTotalesFormaPago(p)}</div>
     <h3 class="section" style="margin-top:14px;">Aportes por apartamento (${(p.aportes||[]).length})</h3>
@@ -12406,7 +12552,7 @@ function renderProyectoDetalle(body, p){
     const nuevoRecaudado = (p.aportes||[]).reduce((s,a)=>s+(a.monto_pagado||0),0);
     const nuevoPct = p.presupuesto_total ? Math.min(100, Math.round(nuevoRecaudado/p.presupuesto_total*100)) : 0;
     const el = document.getElementById('proyRecaudado');
-    if(el) el.textContent = '$'+nuevoRecaudado.toLocaleString(undefined,{maximumFractionDigits:2})+' ('+nuevoPct+'%)';
+    if(el) el.textContent = '$'+nuevoRecaudado.toLocaleString('es-VE',{minimumFractionDigits:2, maximumFractionDigits:2})+' ('+nuevoPct+'%)';
     const porForma = document.getElementById('proyPorForma');
     if(porForma) porForma.innerHTML = htmlTotalesFormaPago(p);
   }
@@ -12425,7 +12571,7 @@ function renderProyectoDetalle(body, p){
       const ap = (p.aportes||[]).find(x=>x.apt_id===aptId);
       const h = ap && ap.historial && ap.historial[idx];
       if(!h) return;
-      if(!confirm('¿Borrar el abono de $'+(h.monto||0).toFixed(2)+' de '+aptId+' ('+(h.forma_pago||'sin medio de pago')+(h.nota ? ', ref. '+h.nota : '')+')?\n\n'
+      if(!confirm('¿Borrar el abono de $'+fmtNum2((h.monto||0))+' de '+aptId+' ('+(h.forma_pago||'sin medio de pago')+(h.nota ? ', ref. '+h.nota : '')+')?\n\n'
         +aptId+' vuelve a deber ese monto en "'+p.nombre+'". El borrado queda en la auditoría.')) return;
       ap.historial.splice(idx,1);
       ap.monto_pagado = ap.historial.reduce((s,x)=>s+(x.monto||0),0);
@@ -12464,7 +12610,7 @@ function renderProyectoDetalle(body, p){
         const totalNuevo = (idx===-1 ? 0 : otros) + (isNaN(nuevoMonto) ? 0 : nuevoMonto);
         // (los aportes historicos pagados unos centavos de mas por redondeo se pueden corregir sin subir)
         if(totalNuevo > (ap.monto_aporte||0) + 0.005 && totalNuevo > (ap.monto_pagado||0) + 0.005){
-          alert('Con ese monto ' + aptId + ' quedaría pagando $' + totalNuevo.toFixed(2) + ', más que su aporte de $' + (ap.monto_aporte||0).toFixed(2) + '.');
+          alert('Con ese monto ' + aptId + ' quedaría pagando $' + fmtNum2(totalNuevo) + ', más que su aporte de $' + fmtNum2((ap.monto_aporte||0)) + '.');
           return;
         }
         if(idx===-1){
@@ -12513,15 +12659,15 @@ function renderProyectoDetalle(body, p){
     const hist = (ap.historial||[]).slice().sort((x,y)=>String(y.fecha||'').localeCompare(String(x.fecha||'')));
     host.innerHTML = '<div class="fichaDeuda ' + (pend > 0.005 ? 'debe' : 'aldia') + '" style="margin:10px 0 6px;">'
       + '<span><b>' + esc(ap.apt_id) + '</b> ' + (pend > 0.005 ? 'debe en ' + esc(p.nombre) : 'pagó todo su aporte') + '</span>'
-      + '<span class="monto">$' + pend.toFixed(2) + '</span></div>'
-      + '<div class="statline"><span>Aporte que le toca</span><b>$' + aporte.toFixed(2) + '</b></div>'
-      + '<div class="statline"><span>Pagado hasta hoy (' + hist.length + (hist.length === 1 ? ' abono' : ' abonos') + ')</span><b style="color:var(--green);">$' + pagado.toFixed(2) + '</b></div>'
+      + '<span class="monto">$' + fmtNum2(pend) + '</span></div>'
+      + '<div class="statline"><span>Aporte que le toca</span><b>$' + fmtNum2(aporte) + '</b></div>'
+      + '<div class="statline"><span>Pagado hasta hoy (' + hist.length + (hist.length === 1 ? ' abono' : ' abonos') + ')</span><b style="color:var(--green);">$' + fmtNum2(pagado) + '</b></div>'
       + (hist.length ? '<div style="font-size:12px;color:var(--sub);margin:6px 0 4px;">Últimos abonos: '
-          + hist.slice(0, 4).map(h=>fechaCorta(String(h.fecha||'').slice(0,10)) + ' $' + (Number(h.monto)||0).toFixed(2) + (h.forma_pago ? ' (' + esc(h.forma_pago) + ')' : '')).join(' · ') + '</div>' : '')
-      + (pend > 0.005 ? '<button class="chip" id="ab_usarPend" style="background:var(--panel2);border:1px solid var(--border);margin:4px 0 8px;">Abonar todo lo pendiente ($' + pend.toFixed(2) + ')</button>' : '');
+          + hist.slice(0, 4).map(h=>fechaCorta(String(h.fecha||'').slice(0,10)) + ' $' + fmtNum2((Number(h.monto)||0)) + (h.forma_pago ? ' (' + esc(h.forma_pago) + ')' : '')).join(' · ') + '</div>' : '')
+      + (pend > 0.005 ? '<button class="chip" id="ab_usarPend" style="background:var(--panel2);border:1px solid var(--border);margin:4px 0 8px;">Abonar todo lo pendiente ($' + fmtNum2(pend) + ')</button>' : '');
     const usar = document.getElementById('ab_usarPend');
     if(usar) usar.onclick = ()=>{ document.getElementById('ab_monto').value = pend.toFixed(2); };
-    document.getElementById('ab_monto').placeholder = pend > 0.005 ? 'Pendiente $' + pend.toFixed(2) : '';
+    document.getElementById('ab_monto').placeholder = pend > 0.005 ? 'Pendiente $' + fmtNum2(pend) : '';
   };
   abApt.addEventListener('change', pintarInfoAbono);
   pintarInfoAbono();
@@ -12539,14 +12685,14 @@ function renderProyectoDetalle(body, p){
     // en un proyecto no se paga de mas: con el aporte saldado ya no se aceptan abonos
     const pendienteAntes = Math.round(((ap.monto_aporte||0) - (ap.monto_pagado||0)) * 100) / 100;
     if(pendienteAntes <= 0.005){ flag.textContent = aptId + ' ya pagó todo su aporte en este proyecto: no se pueden registrar más abonos.'; return; }
-    if(monto > pendienteAntes + 0.005){ flag.textContent = 'El abono supera lo que debe ' + aptId + ' ($' + pendienteAntes.toFixed(2) + '). Corrige el monto.'; return; }
+    if(monto > pendienteAntes + 0.005){ flag.textContent = 'El abono supera lo que debe ' + aptId + ' ($' + fmtNum2(pendienteAntes) + '). Corrige el monto.'; return; }
     const claveRef = s => String(s||'').trim().toLowerCase().replace(/\s+/g,'');
     if(formaPideReferencia(formaPago) && (p.aportes||[]).some(x=>(x.historial||[]).some(h=>h.nota && claveRef(h.nota)===claveRef(referencia)))){
       flag.textContent = 'Ya hay un abono con la referencia ' + referencia + ' en este proyecto. No se registra dos veces.'; return;
     }
     const hoy = new Date().toISOString().slice(0,10);
     if((ap.historial||[]).some(h=>Math.abs((h.monto||0)-monto) < 0.005 && String(h.fecha||'').slice(0,10)===hoy)
-       && !confirm('Hoy ya se registró un abono de $' + monto.toFixed(2) + ' de ' + aptId + '.\n\n¿Es un pago DISTINTO y no el mismo cargado otra vez?')) return;
+       && !confirm('Hoy ya se registró un abono de $' + fmtNum2(monto) + ' de ' + aptId + '.\n\n¿Es un pago DISTINTO y no el mismo cargado otra vez?')) return;
     const btnAb = document.getElementById('btnAbonar');
     if(btnAb.disabled) return;
     btnAb.disabled = true; btnAb.textContent = 'Registrando…';
@@ -12561,8 +12707,8 @@ function renderProyectoDetalle(body, p){
     if(!guardado) return;
     const apt = apartments.find(a=>a.id===aptId);
     const pendiente = Math.max(0, (ap.monto_aporte||0) - (ap.monto_pagado||0));
-    const msg = ()=>fillTemplate(plantillaWA('whatsapp_tpl_abono_proyecto'), {nombre: apt?apt.propietario:'', id: aptId, monto: monto.toFixed(2),
-      forma: formaPago, referencia: formaPideReferencia(formaPago) ? ', ref. '+referencia : '', proyecto: p.nombre, pendiente: pendiente.toFixed(2)});
+    const msg = ()=>fillTemplate(plantillaWA('whatsapp_tpl_abono_proyecto'), {nombre: apt?apt.propietario:'', id: aptId, monto: fmtNum2(monto),
+      forma: formaPago, referencia: formaPideReferencia(formaPago) ? ', ref. '+referencia : '', proyecto: p.nombre, pendiente: fmtNum2(pendiente)});
     const tieneTel = apt && getContactOptions(apt).length>0;
     if(tieneTel) sendWhatsAppToApt(apt, msg);
     flag.textContent = tieneTel ? '✓ Abono registrado, abriendo WhatsApp...' : '✓ Abono registrado (sin teléfono para avisar; agrégalo en Editar)';
@@ -12714,7 +12860,7 @@ function renderResumenTab(body){
   wrap.innerHTML = `
     <h3 class="section">Condominio</h3>
     <div class="statline"><span>Nombre</span><b>${esc(RAW_DATA.condominio)}</b></div>
-    <div class="statline"><span>Presupuesto anual estimado</span><b>$${(presupuestoCache ? presupuestoTotal(presupuestoCache) : RAW_DATA.presupuesto_estimado_anual).toLocaleString()}</b></div>
+    <div class="statline"><span>Presupuesto anual estimado</span><b>$${(presupuestoCache ? presupuestoTotal(presupuestoCache) : RAW_DATA.presupuesto_estimado_anual).toLocaleString('es-VE')}</b></div>
     <h3 class="section" style="margin-top:14px;">Apartamentos</h3>
     <div class="statline"><span>Total</span><b>${totalApts}</b></div>
     <div class="statline"><span>Entregados</span><b style="color:#4f8f6a">${entregados}</b></div>
@@ -12722,13 +12868,13 @@ function renderResumenTab(body){
     <div class="statline"><span>Vendidos sin firmar</span><b style="color:#c1503f">${sinFirmar}</b></div>
     <h3 class="section" style="margin-top:14px;">Deuda</h3>
     <div class="statline"><span>Apartamentos con deuda</span><b style="color:#c1503f">${aptsConDeuda}</b></div>
-    <div class="statline"><span>Deuda total</span><b style="color:#c1503f">$${deudaTotal.toLocaleString(undefined,{maximumFractionDigits:2})}</b></div>
+    <div class="statline"><span>Deuda total</span><b style="color:#c1503f">$${deudaTotal.toLocaleString('es-VE',{minimumFractionDigits:2, maximumFractionDigits:2})}</b></div>
     <h3 class="section" style="margin-top:14px;">Alícuotas</h3>
     <div class="statline"><span>Suma alícuotas apartamentos</span><b>${(sumaAlicuota*100).toFixed(2)}%</b></div>
-    <div class="statline"><span>Suma cuota anual apartamentos</span><b>$${sumaCuotaAnual.toLocaleString(undefined,{maximumFractionDigits:0})}</b></div>
+    <div class="statline"><span>Suma cuota anual apartamentos</span><b>$${sumaCuotaAnual.toLocaleString('es-VE',{maximumFractionDigits:0})}</b></div>
     <h3 class="section" style="margin-top:14px;">Proyectos especiales</h3>
     <div class="statline"><span>Proyectos activos</span><b>${proyectos.length}</b></div>
-    <div class="statline"><span>Recaudado / presupuestado</span><b>$${proyectosRecaudado.toLocaleString(undefined,{maximumFractionDigits:2})} / $${proyectosPresupuesto.toLocaleString()}</b></div>
+    <div class="statline"><span>Recaudado / presupuestado</span><b>$${proyectosRecaudado.toLocaleString('es-VE',{minimumFractionDigits:2, maximumFractionDigits:2})} / $${proyectosPresupuesto.toLocaleString('es-VE')}</b></div>
     <h3 class="section" style="margin-top:14px;">Sótanos</h3>
     <div class="statline"><span>Puestos de estacionamiento independientes</span><b>${parking.length}</b></div>
     <div class="statline"><span>Maleteros independientes</span><b>${maleteros.length}</b></div>
@@ -13043,7 +13189,9 @@ document.getElementById('consultaPanelBody').addEventListener('click', (e)=>{
 document.getElementById('btnCerrarConsultaPanel').addEventListener('click', ()=>{ document.getElementById('consultaPanel').classList.remove('open'); });
 
 // ---------- dashboard ----------
-function fmtMoney(n){ return '$'+(n||0).toLocaleString(undefined,{maximumFractionDigits:2}); }
+// todos los montos se muestran en formato venezolano, en cualquier PC: $5.416,67 y Bs 1.014.820,07
+function fmtMoney(n){ return '$'+fmtNum2(n); }
+function fmtNum2(n){ return (Number(n)||0).toLocaleString('es-VE',{minimumFractionDigits:2, maximumFractionDigits:2}); }
 // boton de accion reutilizable para cualquier fila del dashboard: clic en el id abre la ficha
 // (delegado en dashboardModal via data-apt-id), este boton aparte manda el recordatorio de cobro
 // directo por WhatsApp sin necesidad de abrir la ficha primero (data-recordatorio-id, ya delegado)
@@ -13222,13 +13370,13 @@ function widgetPareto80(){
     return '<div class="dashRow"><span class="dashRank">'+(i+1)+'</span><span class="dashId" data-apt-id="'+esc(rid)+'">'+esc(rid)+'</span>'+
     '<span class="dashOwner">'+esc(dashOwnerName(rid, r.propietario))+'</span><span class="dashVal" style="color:#c1503f;">'+fmtMoney(r.monto)+'</span>'+dashActionBtn(rid)+'</div>';
   }).join('') : '<div class="dashEmpty">Sin datos de deuda cargados.</div>';
-  const nota = pareto.length ? '<div class="assumption" style="margin-top:8px;">Estos '+pareto.length+' apartamento(s) concentran $'+acc.toLocaleString(undefined,{maximumFractionDigits:2})+' ('+pct+'% de la deuda total del condominio). Priorizar cobranza aquí.</div>' : '';
+  const nota = pareto.length ? '<div class="assumption" style="margin-top:8px;">Estos '+pareto.length+' apartamento(s) concentran $'+acc.toLocaleString('es-VE',{minimumFractionDigits:2, maximumFractionDigits:2})+' ('+pct+'% de la deuda total del condominio). Priorizar cobranza aquí.</div>' : '';
   return '<div class="dashWidget" style="grid-column:1/-1;"><h3>Concentración de deuda (Pareto 80%)</h3>'+body+nota+'</div>';
 }
 
 function fmtMoneyShort(n){
   n = n||0;
-  if(Math.abs(n)>=1000) return '$'+(n/1000).toFixed(1)+'K';
+  if(Math.abs(n)>=1000) return '$'+(n/1000).toLocaleString('es-VE',{maximumFractionDigits:1})+'K';
   return '$'+Math.round(n);
 }
 // grafica de linea con la evolucion del total de deuda a lo largo de las actualizaciones
@@ -13769,7 +13917,7 @@ function exportDashboardImage(){
 
   const sinTelText = data.sinTelIds.length ? data.sinTelIds.join('  ·  ') : 'Todos los apartamentos tienen teléfono registrado.';
   const sinTelLines = measureWrapped(sinTelText, '13px -apple-system,Segoe UI,Roboto,sans-serif', W-PAD*2);
-  const paretoNote = data.paretoRows.length ? ('Estos '+data.paretoRows.length+' apartamento(s) concentran $'+data.paretoAcc.toLocaleString(undefined,{maximumFractionDigits:2})+' ('+data.paretoPct+'% de la deuda total del condominio).') : '';
+  const paretoNote = data.paretoRows.length ? ('Estos '+data.paretoRows.length+' apartamento(s) concentran $'+data.paretoAcc.toLocaleString('es-VE',{minimumFractionDigits:2, maximumFractionDigits:2})+' ('+data.paretoPct+'% de la deuda total del condominio).') : '';
   const paretoNoteLines = paretoNote ? measureWrapped(paretoNote, '12px -apple-system,Segoe UI,Roboto,sans-serif', W-PAD*2) : 0;
 
   let H = 120; // header + fecha
@@ -13802,7 +13950,7 @@ function exportDashboardImage(){
     y += 22;
   }
   function barRow(id, val, max, color, suffix){
-    const label = suffix ? (val+' '+suffix) : ('$'+val.toLocaleString(undefined,{maximumFractionDigits:2}));
+    const label = suffix ? (val+' '+suffix) : ('$'+val.toLocaleString('es-VE',{minimumFractionDigits:2, maximumFractionDigits:2}));
     ctx.fillStyle = '#e7edf5'; ctx.font = 'bold 13px -apple-system,Segoe UI,Roboto,sans-serif';
     ctx.fillText(id, PAD, y);
     ctx.textAlign = 'right';
@@ -13829,7 +13977,7 @@ function exportDashboardImage(){
     ctx.fillStyle = '#e7edf5'; ctx.font = 'bold 13px -apple-system,Segoe UI,Roboto,sans-serif';
     ctx.fillText(b.label+'  ('+b.count+' apto(s))', PAD, y);
     ctx.textAlign = 'right';
-    ctx.fillStyle = b.color; ctx.fillText('$'+b.monto.toLocaleString(undefined,{maximumFractionDigits:2}), W-PAD, y);
+    ctx.fillStyle = b.color; ctx.fillText('$'+b.monto.toLocaleString('es-VE',{minimumFractionDigits:2, maximumFractionDigits:2}), W-PAD, y);
     ctx.textAlign = 'left';
     const barW = W-PAD*2, pct = Math.max(0.02, b.count/bucketMax);
     ctx.fillStyle = '#2a3646'; ctx.fillRect(PAD, y+6, barW, 6);
