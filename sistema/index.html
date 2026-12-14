@@ -6372,7 +6372,8 @@ function renderEgresosSeccion(body){
             + (p.tipo === 'factura' ? ' ' + (p.fac.comprobante_url
                   ? '<span style="color:var(--green);" title="' + escHtml((p.fac.documento ? 'Factura ' + p.fac.documento + ' · ' : '') + 'con archivo: tócalo en 🧾 para verlo') + '">🧾📎</span>'
                   : '<span style="color:var(--amber);font-weight:700;" title="Adjunta la foto o el PDF con el botón 🧾">⚠️ falta factura o recibo</span>')
-                + ' <button class="accionBtn" data-soporte-factura="' + p.factura_id + '" title="Factura, proveedor y archivo de soporte">🧾</button>' : '')
+                + ' <button class="accionBtn" data-soporte-factura="' + p.factura_id + '" title="Factura, proveedor y archivo de soporte">🧾</button>'
+                + (esMaster() && Number(p.fac.pagado) <= 0.005 ? '<button class="accionBtn" data-anular-factura="' + p.factura_id + '" title="Anular esta factura (administrador)">🚫</button>' : '') : '')
             + (egresoAbierto===p.clave || pagoMultiple ? '' : '<button class="chip" data-pagar="' + p.clave + '" style="background:#d35400;color:#fff;">💸 Pagar</button>')
             + '</span></div>' + (p.tipo === 'factura' ? '<div data-soporte-fhost="' + p.factura_id + '"></div>' : '')
             + (egresoAbierto===p.clave ? formPago(p) : '')).join('')
@@ -6535,6 +6536,20 @@ function renderEgresosSeccion(body){
       await refrescarCuentas();
     };
   }
+  // el administrador anula una factura mal cargada y sin pagos: no se borra, queda marcada (y en la auditoría)
+  sec.querySelectorAll('[data-anular-factura]').forEach(b=>{
+    b.onclick = async ()=>{
+      const f = facturasCache.find(x=>x.id === b.dataset.anularFactura);
+      if(!f) return;
+      if(Number(f.pagado) > 0.005){ alert('Esta factura ya tiene pagos por ' + fmtMoney(Number(f.pagado)) + ': anula primero esos pagos en «Pagado en el mes».'); return; }
+      if(!confirm('¿Anular la factura «' + f.descripcion + '»' + (f.proveedor ? ' de ' + f.proveedor : '') + ' por ' + fmtMoney(Number(f.monto)) + '?\n\n'
+          + 'Sale de Pagos y de Estados de cuenta. No se borra: queda marcada como anulada y en la Auditoría.')) return;
+      b.disabled = true;
+      const { error } = await db.from('facturas_por_pagar').update({anulada: true}).eq('id', f.id);
+      if(error){ b.disabled = false; alert('No se pudo anular: ' + error.message); return; }
+      await refrescarCuentas();
+    };
+  });
   sec.querySelectorAll('[data-soporte-factura]').forEach(b=>{
     b.onclick = async ()=>{
       const host = sec.querySelector('[data-soporte-fhost="' + b.dataset.soporteFactura + '"]');
