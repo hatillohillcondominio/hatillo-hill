@@ -6318,6 +6318,70 @@ async function registrarCargaNomina(){
     + (fallas.length ? '\n\nNo se pudieron registrar:\n' + fallas.join('\n') : ''));
 }
 
+// ---------- lista para el banco: una transferencia por renglón de nómina pendiente ----------
+// Sale de lo que Pagos tiene por pagar (ya con préstamos, faltas y retenciones rebajados y
+// respetando el calendario de quincenas). Se copia o se baja en Excel para hacer las transferencias.
+function filasListaBanco(q, tasa){
+  const filas = [];
+  porPagar.filter(p=>p.conceptos && p.empleado_id && p.q === q).forEach(p=>{
+    const e = empleadosCache.find(x=>x.id === p.empleado_id) || {};
+    p.conceptos.filter(c=>c.pendiente > 0.004).forEach(c=>{
+      filas.push({periodo: p.periodo, empleado: e.nombre || 'empleado', cedula: e.cedula || '', cuenta: e.cuenta_banco || '',
+        concepto: c.concepto, usd: c.pendiente, bs: tasa > 0 ? redondear2(c.pendiente * tasa) : null,
+        motivo: c.concepto + ' ' + (q === 1 ? '15' : '30') + ' ' + mesLegible(p.periodo).toLowerCase(),
+        nota: c.descuento > 0.004 ? fmtNum2(c.bruto) + c.descuentos.map(d=>' − ' + fmtNum2(d.monto) + ' ' + (d.acordado ? 'préstamo' : d.concepto)).join('') : ''});
+    });
+  });
+  return filas;
+}
+async function pintarListaBanco(panel){
+  const qs = [1, 2].filter(q=>porPagar.some(p=>p.conceptos && p.empleado_id && p.q === q));
+  if(!qs.length){
+    panel.innerHTML = '<div class="assumption">No hay transferencias de nómina pendientes' + (quincenasEnEspera.length ? ': ' + quincenasEnEspera.map(esc).join('; ') : '') + '.</div>';
+    return;
+  }
+  const hoy = hoyCaracasISO();
+  const t = await tasaDelDia(hoy);
+  let q = qs[0], tasa = t ? Number(t.tasa) : (Number(tasaDia) || 0);
+  const pintar = ()=>{
+    const filas = filasListaBanco(q, tasa);
+    const totUsd = redondear2(filas.reduce((s, f)=>s + f.usd, 0)), totBs = redondear2(filas.reduce((s, f)=>s + (f.bs || 0), 0));
+    const sinCuenta = [...new Set(filas.filter(f=>!f.cuenta || !f.cedula).map(f=>f.empleado))];
+    panel.innerHTML = '<div style="border:1px solid var(--border);border-radius:10px;padding:8px 12px;margin:0 0 10px;background:var(--panel);">'
+      + '<div class="form-row two"><div><label>Quincena</label><select id="lbQ">' + qs.map(x=>'<option value="' + x + '"' + (x === q ? ' selected' : '') + '>' + (x === 1 ? 'Del 15' : 'Del 30') + '</option>').join('') + '</select></div>'
+      + '<div><label>Tasa BCV (Bs por $)</label><input type="number" step="0.0001" id="lbTasa" value="' + (tasa || '') + '"></div></div>'
+      + '<div class="assumption" style="margin:2px 0 6px;">Una transferencia por renglón, ya con el préstamo, las faltas y las retenciones rebajados. '
+        + (t ? 'Tasa BCV del ' + fechaCorta(t.fecha) + '; cámbiala si pagas con otra.' : 'Escribe la tasa del día.') + '</div>'
+      + (sinCuenta.length ? '<div class="assumption" style="color:#c1503f;">⚠️ Sin cédula o cuenta en su ficha: ' + sinCuenta.map(esc).join(', ') + '.</div>' : '')
+      + '<div class="presuScroll"><table class="tablaPresu"><thead><tr><th style="text-align:left;">Empleado</th><th style="text-align:left;">Cédula</th><th style="text-align:left;">Cuenta</th>'
+        + '<th style="text-align:left;">Concepto (motivo)</th><th>$</th><th>Bs</th></tr></thead><tbody>'
+        + filas.map(f=>'<tr><td style="text-align:left;">' + esc(f.empleado) + '</td><td style="text-align:left;">' + esc(f.cedula) + '</td><td style="text-align:left;">' + esc(f.cuenta) + '</td>'
+          + '<td style="text-align:left;">' + esc(f.motivo) + (f.nota ? '<div style="font-size:10.5px;color:#c1503f;">' + esc(f.nota) + '</div>' : '') + '</td>'
+          + '<td>' + fmtNum2(f.usd) + '</td><td><b>' + (f.bs != null ? fmtNum2(f.bs) : '—') + '</b></td></tr>').join('')
+        + '<tr style="font-weight:700;"><td colspan="4" style="text-align:left;">' + filas.length + ' transferencia(s)</td><td>' + fmtNum2(totUsd) + '</td><td>' + (tasa > 0 ? fmtNum2(totBs) : '—') + '</td></tr>'
+      + '</tbody></table></div>'
+      + '<div style="display:flex;gap:6px;margin-top:8px;"><button class="chip" id="lbCopiar" style="flex:1;background:var(--accent);color:#fff;padding:9px;">📋 Copiar</button>'
+      + '<button class="chip" id="lbExcel" style="flex:1;background:var(--panel2);border:1px solid var(--border);padding:9px;">⬇️ Excel</button></div></div>';
+    panel.querySelector('#lbQ').onchange = ev=>{ q = Number(ev.target.value); pintar(); };
+    panel.querySelector('#lbTasa').onchange = ev=>{ tasa = parseFloat(ev.target.value) || 0; pintar(); };
+    panel.querySelector('#lbCopiar').onclick = async ev=>{
+      if(!(tasa > 0)){ alert('Escribe la tasa BCV.'); return; }
+      const texto = ['Empleado\tCédula\tCuenta\tMotivo\tMonto $\tMonto Bs']
+        .concat(filas.map(f=>[f.empleado, f.cedula, f.cuenta, f.motivo, fmtNum2(f.usd), fmtNum2(f.bs)].join('\t'))).join('\n');
+      try{ await navigator.clipboard.writeText(texto); ev.target.textContent = '✓ Copiado'; setTimeout(()=>{ ev.target.textContent = '📋 Copiar'; }, 2000); }
+      catch(e){ alert('No se pudo copiar: ' + e.message); }
+    };
+    panel.querySelector('#lbExcel').onclick = ()=>{
+      if(!(tasa > 0)){ alert('Escribe la tasa BCV.'); return; }
+      const wb = XLSX.utils.book_new();
+      xlsHoja(wb, 'Transferencias', filas.map(f=>({'Mes': mesLegible(f.periodo), 'Empleado': f.empleado, 'Cédula': f.cedula, 'Cuenta': f.cuenta,
+        'Motivo': f.motivo, 'Detalle': f.nota, 'Monto $': xlsNum(f.usd), 'Tasa BCV': tasa, 'Monto Bs': xlsNum(f.bs)})));
+      XLSX.writeFile(wb, 'nomina_' + (q === 1 ? '15' : '30') + '_' + hoy + '.xlsx');
+    };
+  };
+  pintar();
+}
+
 // ---------- corrección de un pago a proveedor (solo el administrador, solo meses abiertos) ----------
 // ---------- calendario de la nómina ----------
 // La 1ra quincena se paga desde el día 10 y la 2da desde el 25 de su mes (decisión del
@@ -6495,6 +6559,7 @@ function renderEgresosSeccion(body){
           + '<input type="file" id="cnArchivo" accept=".xls,.xlsx,.ods,.csv,.txt" multiple style="display:none;"></label>'
           + '<div id="cnAviso" class="assumption" style="margin:0 0 6px;">Cada concepto va en su propia transferencia: adjunta el estado de cuenta (Excel, CSV; uno o varios archivos) y se registran todas de una vez, ya conciliadas.</div>'
         : '')
+    + (hayNomina ? '<button class="chip" id="lbAbrir" style="display:block;width:100%;background:var(--panel2);border:1px solid var(--border);padding:9px;margin:6px 0;">📋 Lista para el banco: transferencias de nómina pendientes</button><div id="lbPanel"></div>' : '')
     + '<div id="cnPanel"></div>'
     + (puedeDinero() && porPagar.filter(esMultiPagable).length >= 2
         ? '<button class="chip" id="pmModo" style="width:100%;padding:9px;margin:6px 0;' + (pagoMultiple ? 'background:var(--panel2);color:var(--sub);border:1px solid var(--border);' : 'background:#7b4fb0;color:#fff;') + '">'
@@ -6540,6 +6605,12 @@ function renderEgresosSeccion(body){
   if(pmModo) pmModo.onclick = ()=>{ pagoMultiple = pagoMultiple ? null : new Set(); egresoAbierto = null; renderSidebar(); };
   if(pagoMultiple) pintarPagoMultiple(sec);
   // carga de la nómina desde el estado de cuenta
+  const lbAbrir = sec.querySelector('#lbAbrir');
+  if(lbAbrir) lbAbrir.onclick = ()=>{
+    const panel = sec.querySelector('#lbPanel');
+    if(panel.innerHTML){ panel.innerHTML = ''; return; }
+    pintarListaBanco(panel);
+  };
   const cnArchivo = sec.querySelector('#cnArchivo');
   if(cnArchivo) cnArchivo.onchange = async e=>{
     const files = e.target.files;
