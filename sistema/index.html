@@ -11272,9 +11272,11 @@ function renderFichaResumen(pane){
   const conSesion = !!(db && miPerfil);
   pane.innerHTML =
     '<div style="font-size:14px;font-weight:700;">' + esc(apt.propietario||'Sin propietario asignado') + '</div>'
-    + '<div style="font-size:12px;color:var(--sub);margin:2px 0 10px;">Torre ' + esc(apt.torre) + ' · Piso ' + esc(apt.piso)
-      + (apt.alicuota!=null ? ' · Alícuota ' + apt.alicuota + '%' : '')
+    + '<div style="font-size:12px;color:var(--sub);margin:2px 0 10px;">'
+      + (apt.torre ? 'Torre ' + esc(apt.torre) + ' · Piso ' + esc(apt.piso) : 'Fuera del edificio 3D')
+      + (apt.alicuota!=null ? ' · Alícuota ' + fmtAlicuotaPct(apt.alicuota) : '')
       + (apt.alquilado ? ' · 🏠 Alquilado' : '') + '</div>'
+    + htmlDesoFicha(apt)
     + (enCobranza(apt) ? '<div style="background:rgba(123,79,176,.15);border:1px solid #7b4fb0;color:#b48ae6;border-radius:10px;padding:7px 10px;margin-bottom:8px;font-size:12.5px;font-weight:700;">⚖️ En cobranza con la abogada'
         + (cobranza.abogada ? ' (' + escHtml(cobranza.abogada.nombre) + ')' : '') + ' desde ' + fmtFechaCorta(enCobranza(apt).desde)
         + (enCobranza(apt).nota ? '<div style="font-weight:400;color:var(--sub);">' + escHtml(enCobranza(apt).nota) + '</div>' : '') + '</div>' : '')
@@ -11297,7 +11299,10 @@ function renderFichaResumen(pane){
     + '<div id="fichaMovs" class="empty">' + (conSesion ? 'Cargando…' : 'Entra con tu cuenta para ver recibos y pagos.') + '</div>'
     + '<div class="savebar"><button class="btn ghost" id="btnFlyFicha">Ver en 3D</button></div>';
   pane.querySelectorAll('[data-ir]').forEach(b=>{ b.onclick = ()=> irAFichaTab(b.dataset.ir); });
-  document.getElementById('btnFlyFicha').onclick = ()=> volarAApt(apt);
+  const btnFly = document.getElementById('btnFlyFicha');
+  if(apt.torre) btnFly.onclick = ()=> volarAApt(apt); else btnFly.style.display = 'none';
+  const btnEntregar = pane.querySelector('[data-entregar-apt]');
+  if(btnEntregar) btnEntregar.onclick = ()=> entregarApartamentoDeso(apt);
   if(!conSesion) return;
   pintarCargosPendientes(apt);
   db.from('v_estado_cuenta').select('*').eq('apartamento_id', apt.id)
@@ -11321,6 +11326,58 @@ function renderFichaResumen(pane){
       host.querySelectorAll('[data-ver-recibo]').forEach(b=>{ b.onclick = ()=>abrirRecibo(b.dataset.verRecibo); });
       conectarPagoAdmin(host, async ()=>{ await recargarDeuda(); await refrescarTrasMovimiento(); irAFichaTab('resumen'); });
     });
+}
+
+// ---------- DESO (sql/47) ----------
+// La unidad 'DESO' ("DESO puestos y maleteros") lleva la alicuota de los apartamentos
+// que DESO no ha entregado (estan en 0) y de los puestos y maleteros extra. Al entregar
+// uno, el administrador le pone su alicuota y la base se la resta a DESO.
+const DESO_ID = 'DESO';
+function fmtAlicuotaPct(a){
+  return (Number(a)*100).toLocaleString('es-VE', {minimumFractionDigits:2, maximumFractionDigits:4}) + ' %';
+}
+function desoPorEntregar(){
+  return apartments.filter(a=>a.id!==DESO_ID && a.torre && Number(a.alicuota)===0)
+    .sort((x,y)=>x.id.localeCompare(y.id));
+}
+function htmlDesoFicha(apt){
+  const deso = apartments.find(a=>a.id===DESO_ID);
+  if(!deso) return '';
+  const caja = t=>'<div style="background:rgba(59,120,181,.12);border:1px solid #3b78b5;border-radius:10px;padding:8px 10px;margin-bottom:8px;font-size:12.5px;">' + t + '</div>';
+  if(apt.id === DESO_ID){
+    const pend = desoPorEntregar();
+    return caja('🏗️ Aquí se cobra lo que DESO no ha entregado'
+      + (pend.length ? ': <b>' + pend.map(a=>esc(a.id)).join(', ') + '</b>' : '') + ', más sus puestos y maleteros extra.'
+      + (pend.length ? '<div style="color:var(--sub);margin-top:3px;">Al entregar un apartamento, ábrelo y usa «Entregar apartamento»: su alícuota se resta de aquí.</div>'
+                     : '<div style="color:var(--sub);margin-top:3px;">Ya entregó todos los apartamentos: solo quedan los puestos y maleteros extra.</div>'));
+  }
+  if(apt.torre && Number(apt.alicuota)===0){
+    return caja('🏗️ Sin entregar por DESO: su alícuota se cobra en «' + esc(deso.propietario||DESO_ID) + '» (' + fmtAlicuotaPct(deso.alicuota) + ').'
+      + (esMaster() ? '<div style="margin-top:6px;"><button class="btn primary" data-entregar-apt="' + esc(apt.id) + '">🔑 Entregar apartamento (ponerle su alícuota)</button></div>'
+                    : '<div style="color:var(--sub);margin-top:3px;">La entrega la registra el administrador.</div>'));
+  }
+  return '';
+}
+async function entregarApartamentoDeso(apt){
+  const deso = apartments.find(a=>a.id===DESO_ID);
+  if(!deso) return;
+  const txt = prompt('Alícuota de ' + apt.id + ' en % (por ejemplo 1,30).\n\nSe le resta a «' + (deso.propietario||DESO_ID) + '», que hoy tiene ' + fmtAlicuotaPct(deso.alicuota) + '.');
+  if(txt == null) return;
+  const limpio = String(txt).replace('%','').trim();
+  const pct = Number(limpio.includes(',') ? limpio.replace(/\./g,'').replace(',','.') : limpio);
+  if(!(pct > 0 && pct < 10)){ alert('Escribe la alícuota en %, entre 0 y 10 (por ejemplo 1,30).'); return; }
+  const frac = Math.round(pct * 10000) / 1000000;
+  const queda = Math.round((Number(deso.alicuota) - frac) * 1000000) / 1000000;
+  if(queda < 0){ alert('DESO quedaría en negativo: tiene ' + fmtAlicuotaPct(deso.alicuota) + '.'); return; }
+  if(!confirm('¿Entregar ' + apt.id + '?\n\n' + apt.id + ' pasa de 0 a ' + fmtAlicuotaPct(frac)
+    + '\n' + (deso.propietario||DESO_ID) + ' pasa de ' + fmtAlicuotaPct(deso.alicuota) + ' a ' + fmtAlicuotaPct(queda)
+    + '\n\nVale desde el próximo recibo que se emita. Recuerda poner el nuevo propietario en Datos.')) return;
+  const { error } = await db.rpc('entregar_apartamento', { p_apt: apt.id, p_alicuota: frac });
+  if(error){ alert('No se pudo entregar: ' + error.message); return; }
+  await cargarDesdeBase();
+  selected = { type:'apt', ref: apartments.find(a=>a.id===apt.id) };
+  renderFichaBody();
+  await refrescarTrasMovimiento();
 }
 
 // cargos sueltos que todavia no entran en un recibo: se pueden quitar hasta que se emita
